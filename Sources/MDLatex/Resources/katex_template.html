@@ -2,6 +2,44 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+        <!--
+          Content-Security-Policy (defense-in-depth XSS guard). Caller
+          content is rendered through Down with raw-HTML passthrough
+          (`.unsafe`) and injected into `innerHTML`, so an inline event
+          handler or `javascript:` URL in a reply could otherwise run
+          script. Notes:
+            • script-src uses a per-load NONCE (substituted by Swift in
+              `assembleTemplate`). There is no `'unsafe-inline'`, so the
+              only scripts that run are the nonce-carrying tags below (the
+              bundled KaTeX files + the renderer block); injected `on*`
+              handlers and `javascript:`/`vbscript:` URLs are refused by the
+              engine — they cannot carry the nonce. Script injected by the
+              host via WKWebView `evaluateJavaScript` is NOT subject to CSP,
+              so the Swift render calls keep working.
+            • style-src allows 'unsafe-inline' because KaTeX and the Swift
+              `<style>` block rely on inline styles (CSS injection is not a
+              script-execution vector). NO nonce here — a nonce in style-src
+              would make the engine ignore 'unsafe-inline'. `file:` admits
+              the bundled katex.min.css.
+            • KaTeX 0.16.22 is BUNDLED (KatexAssets/, resolved against the
+              file base URL Swift passes to `loadHTMLString`) — rendering
+              never touches the network. Note that `integrity=` is NOT set
+              on the tags below: SRI does not apply to file: URLs, and the
+              assets ship inside the signed app bundle. The vendored bytes
+              were verified against the published KaTeX sha384 hashes when
+              they were bundled; re-verify these on any upgrade:
+                katex.min.css
+                  sha384-5TcZemv2l/9On385z///+d7MSYlvIEw9FuZTIdZ14vJLqWphw7e7ZPuOiCHJcFCP
+                katex.min.js
+                  sha384-cMkvdD8LoxVzGF/RPUKAcvmm49FQ0oxwDF3BGKtDXcEc+T1b2N+teh/OJfpU0jr6
+                contrib/auto-render.min.js
+                  sha384-hCXGrW6PitJEwbkoStFjeJxv+fSOOQKOPbJxSfM6G5sWZjAyWhXiTIIAmQqnlLlh
+                contrib/mhchem.min.js
+                  sha384-F2ptQFZqNJuqfGGl28mIXyQ5kXH48spn7rcoS0Y9psqIKAcZPLd1NzwFlm/bl1mH
+            • font-src file: admits KaTeX's woff2 fonts; data: keeps the
+              base64 @font-face the Swift theme injects working.
+        -->
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__CSP_NONCE__'; style-src 'unsafe-inline' file:; font-src file: data:; img-src https: data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
         <meta
         name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
@@ -9,19 +47,112 @@
         <title>KaTeX Renderer</title>
         <link
         rel="stylesheet"
-        href="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css"
+        href="KatexAssets/katex.min.css"
         />
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/contrib/auto-render.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/contrib/mhchem.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/katex.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/contrib/auto-render.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/contrib/mhchem.min.js"></script>
 </head>
 <body>
+    <!-- Stable region: fully-parsed markdown blocks. Append-only during
+         streaming; treated as frozen by the renderer. -->
     <div id="content"></div>
-    <script>
+    <!-- Streaming region: mutating tail. Plain text appended
+         per-token via `appendStreamToken`; promoted into `#content` as
+         a parsed block when a syntactic boundary is hit via
+         `promoteStreamTail`. When a pending unclosed fence (code or
+         LaTeX) is detected, the tail is replaced with a monospace
+         `.md-pending` block until closure. -->
+    <div id="stream-tail" class="md-streaming"></div>
+    <script nonce="__CSP_NONCE__">
+        // ─── HTML sanitizer (defense-in-depth XSS guard) ─────────────
+        //
+        // Every markdown block reaching an `innerHTML` sink below is
+        // built from caller-supplied content via Down with raw-HTML passthrough
+        // (`.unsafe`), so it can carry attacker markup such as
+        // `<img src=x onerror=...>` or `<a href="javascript:...">`.
+        // Route EVERY string through here before assigning it to a live
+        // `innerHTML`:
+        //   1. Parse in an INERT document (`DOMParser`) — detached nodes
+        //      don't fetch resources and `onerror`/`onload` never fire,
+        //      so the markup is scrubbed before it can touch a browsing
+        //      context.
+        //   2. Drop dangerous elements outright (script/iframe/style/…);
+        //      head-hoisted nodes are discarded by serialising body only.
+        //   3. Strip every inline event handler (`on*`) and neutralise
+        //      `javascript:`/`vbscript:`/`data:text/html` URLs on
+        //      URL-bearing attributes.
+        // LaTeX is plain text in the markup (`\(…\)` / `\[…\]`), so it
+        // round-trips untouched and `renderMathInElement` still renders
+        // it afterwards. The CSP `<meta>` is the engine-level backstop;
+        // this keeps the DOM clean regardless of CSP support.
+        var SANITIZE_FORBIDDEN_TAGS = {
+            SCRIPT: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, BASE: 1, LINK: 1,
+            META: 1, FORM: 1, FRAME: 1, FRAMESET: 1, APPLET: 1, STYLE: 1,
+            NOSCRIPT: 1, TEMPLATE: 1, TITLE: 1
+        };
+        var SANITIZE_URL_ATTRS = {
+            href: 1, src: 1, 'xlink:href': 1, action: 1, formaction: 1,
+            background: 1, poster: 1, data: 1, srcset: 1, 'xml:base': 1
+        };
+        function sanitizeHTML(dirty) {
+            if (!dirty) return '';
+            var doc;
+            try {
+                doc = new DOMParser().parseFromString(String(dirty), 'text/html');
+            } catch (e) {
+                // Parsing failed — never feed the raw string to a live sink.
+                console.error('sanitizeHTML parse failed:', e);
+                return '';
+            }
+            var root = doc && doc.body;
+            if (!root) return '';
+            var walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+            var drop = [];
+            var el = walker.nextNode();
+            while (el) {
+                var tag = (el.tagName || '').toUpperCase();
+                if (SANITIZE_FORBIDDEN_TAGS[tag]) {
+                    drop.push(el);
+                } else if (el.attributes && el.attributes.length) {
+                    // Snapshot first — removeAttribute mutates the live map.
+                    var attrs = Array.prototype.slice.call(el.attributes);
+                    for (var i = 0; i < attrs.length; i++) {
+                        var name = (attrs[i].name || '').toLowerCase();
+                        var val = attrs[i].value || '';
+                        if (name.indexOf('on') === 0) {           // event handlers
+                            el.removeAttribute(attrs[i].name);
+                            continue;
+                        }
+                        if (SANITIZE_URL_ATTRS[name]) {
+                            // Strip control chars/whitespace before scheme test
+                            // (defeats "java\tscript:" / leading-newline tricks).
+                            var probe = val.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+                            if (probe.indexOf('javascript:') === 0 ||
+                                probe.indexOf('vbscript:') === 0 ||
+                                probe.indexOf('data:text/html') === 0) {
+                                el.removeAttribute(attrs[i].name);
+                                continue;
+                            }
+                        }
+                        if (name === 'style' &&
+                            /javascript:|vbscript:|expression\s*\(/i.test(val)) {
+                            el.removeAttribute(attrs[i].name);
+                        }
+                    }
+                }
+                el = walker.nextNode();
+            }
+            for (var j = 0; j < drop.length; j++) {
+                if (drop[j].parentNode) drop[j].parentNode.removeChild(drop[j]);
+            }
+            return root.innerHTML;
+        }
+
         function renderAllContent(html, completion) {
             const content = document.getElementById('content');
             if (content) {
-                content.innerHTML = html;
+                content.innerHTML = sanitizeHTML(html);
                 renderMathContent();
                 setupImageLoadHandlers(); // Setup image load handlers after content is added
                 // Waiting 2 animation frames to ensure layout
@@ -33,7 +164,7 @@
                 });
             }
         }
-        
+
         function renderMathContent() {
             const content = document.getElementById("content");
             if (content) {
@@ -47,16 +178,340 @@
             }
         }
 
-        function updateHeight() {
-            const content = document.getElementById('content');
-            if (content) {
-                setTimeout(() => {
-                    const height = content.scrollHeight;
-                    if (window.webkit?.messageHandlers?.contentHeight) {
-                        window.webkit.messageHandlers.contentHeight.postMessage(height);
-                    }
-                }, 100); // Adjust delay as needed
+        // ─── Streaming helpers ──────────────────────────────────────
+        //
+        // The streaming model has three zones:
+        //   • #content       — frozen, parsed-once markdown blocks
+        //   • #stream-tail   — active tail (plain text spans OR
+        //                      a single .md-pending <pre> when an
+        //                      unclosed fence is buffered)
+        //
+        // Token cadence: Swift calls `appendStreamToken(text)` for
+        // every streamed delta. Boundary commits: Swift calls
+        // `promoteStreamTail(parsedHTML)` to move the accumulated
+        // buffer into #content as a parsed block.
+
+        function appendStreamToken(text) {
+            const tail = document.getElementById('stream-tail');
+            if (!tail) return;
+            // Strip any pending-fence styling — once a normal token
+            // arrives, the tail is plain text again.
+            if (tail.firstChild && tail.firstChild.nodeName === 'PRE'
+                && tail.firstChild.classList.contains('md-pending')) {
+                // We're appending into a pending fence — extend its content
+                tail.firstChild.appendChild(document.createTextNode(text));
+            } else {
+                tail.appendChild(document.createTextNode(text));
             }
+            updateHeight();
+        }
+
+        // Replace the tail with a monospace <pre> showing the entire
+        // pending buffer. Used when a syntactic-fence open is detected
+        // (unclosed ``` or \\( / \\[) — render as plain monospace
+        // until the close arrives.
+        function setStreamPending(buffer) {
+            const tail = document.getElementById('stream-tail');
+            if (!tail) return;
+            tail.innerHTML = '';
+            const pre = document.createElement('pre');
+            pre.className = 'md-pending';
+            pre.textContent = buffer;
+            tail.appendChild(pre);
+            updateHeight();
+        }
+
+        // Boundary commit: move the tail's buffer into #content as a
+        // properly-parsed markdown block, clear the tail, run KaTeX
+        // on the new block, and re-register image handlers.
+        function promoteStreamTail(parsedHTML, completion) {
+            const tail = document.getElementById('stream-tail');
+            const content = document.getElementById('content');
+            if (!tail || !content) { if (completion) completion(); return; }
+            const div = document.createElement('div');
+            div.innerHTML = sanitizeHTML(parsedHTML);
+            content.appendChild(div);
+            tail.innerHTML = '';
+            renderMathInElement(div, {
+                delimiters: [
+                    { left: "\\(", right: "\\)", display: false },
+                    { left: "\\[", right: "\\]", display: true }
+                ],
+                throwOnError: false
+            });
+            setupImageLoadHandlers();
+            requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                    updateHeight();
+                    if (completion) completion();
+                });
+            });
+        }
+
+        // Clear both zones — used on a non-monotonic content reset
+        // (e.g. the message text was edited rather than extended).
+        function resetAllContent() {
+            const content = document.getElementById('content');
+            const tail = document.getElementById('stream-tail');
+            if (content) {
+                content.innerHTML = '';
+                content.style.transition = 'none';
+                content.style.opacity = '1';
+            }
+            if (tail) tail.innerHTML = '';
+            animationCompleteSent = false;
+            // Invalidate any in-flight word-reveal ticker and re-enable
+            // normal full-height reporting for the next render.
+            wordRevealGeneration++;
+            suppressAutoHeight = false;
+            lastReportedHeight = 0;
+            updateHeight();
+        }
+
+        // ─── Word-by-word reveal (typewriter) ──────────────────────
+        //
+        // Word-by-word reveal (`renderWithWordReveal` /
+        // `wrapAndRevealWords`). Unlike the
+        // `.token` streaming path, this takes the COMPLETE markdown HTML
+        // and animates only its *reveal*:
+        //   1. Inject invisibly (opacity:0) so layout + KaTeX resolve
+        //      before the user sees anything.
+        //   2. Run KaTeX over the whole thing FIRST — otherwise the word
+        //      wrapper fragments `\(…\)` / `\[…\]` across <span>s and
+        //      auto-render can no longer match the delimiters.
+        //   3. Wrap each non-math word in a `.word-reveal` span (and each
+        //      KaTeX formula as one unit) with an incrementing
+        //      `animation-delay` so they fade in in sequence.
+        //
+        // Progressive height (the bit that makes it look right): while
+        // revealing we SUPPRESS the normal full-height `updateHeight` and
+        // instead grow the reported height line-by-line as each word's fade
+        // starts. The SwiftUI frame therefore only ever reaches the
+        // last-revealed line, so the WebView clips everything below it —
+        // unrevealed bullets, dividers, tables and blank space stay hidden
+        // until the typewriter reaches them (via `suppressAutoHeight`
+        // plus a per-word height ticker). Without this the
+        // frame is full-height from frame 1 and the whole skeleton shows up
+        // ahead of the text.
+        var animationCompleteSent = false;
+        var suppressAutoHeight = false;   // word-reveal owns height while true
+        var lastReportedHeight = 0;
+        // Bumped on every reveal / reset so a recycled (pooled) WebView's
+        // in-flight ticker from a previous render can't post stale heights.
+        var wordRevealGeneration = 0;
+
+        function postContentHeight(h) {
+            if (window.webkit?.messageHandlers?.contentHeight) {
+                window.webkit.messageHandlers.contentHeight.postMessage(h);
+            }
+        }
+
+        function renderWithWordReveal(html, msPerWord) {
+            const content = document.getElementById('content');
+            const tail = document.getElementById('stream-tail');
+            if (!content) return;
+            if (tail) tail.innerHTML = '';
+            animationCompleteSent = false;
+            suppressAutoHeight = true;   // progressive ticker owns height now
+            lastReportedHeight = 0;
+            const myGen = ++wordRevealGeneration;
+
+            content.style.transition = 'none';
+            content.style.opacity = '0';
+            content.innerHTML = sanitizeHTML(html);
+            renderMathContent();        // KaTeX over the full content — once.
+            setupImageLoadHandlers();
+
+            // Two rAFs: let the browser process the style change and KaTeX's
+            // synchronous DOM insertion before we walk for word wrapping.
+            requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                    wrapAndRevealWords(content, msPerWord, myGen);
+                });
+            });
+        }
+
+        function wrapAndRevealWords(container, msPerWord, myGen) {
+            let wordIndex = 0;
+            const wordSpans = [];
+
+            function walk(node) {
+                if (node.nodeType === 3 /* TEXT_NODE */) {
+                    // Skip text inside a KaTeX subtree — math reveals as one unit.
+                    let parent = node.parentElement;
+                    while (parent && parent !== container) {
+                        if (parent.classList && parent.classList.contains('katex')) return;
+                        parent = parent.parentElement;
+                    }
+                    if (!/\S/.test(node.textContent)) return;
+                    const parts = node.textContent.split(/(\s+)/);
+                    const frag = document.createDocumentFragment();
+                    parts.forEach(part => {
+                        if (/^\s+$/.test(part)) {
+                            frag.appendChild(document.createTextNode(part));
+                        } else if (part) {
+                            const span = document.createElement('span');
+                            span.className = 'word-reveal';
+                            span.style.animationDelay = (wordIndex * msPerWord) + 'ms';
+                            span.textContent = part;
+                            frag.appendChild(span);
+                            wordSpans.push(span);
+                            wordIndex++;
+                        }
+                    });
+                    node.parentNode.replaceChild(frag, node);
+                } else if (node.nodeType === 1 /* ELEMENT_NODE */) {
+                    // Math reveals as a SINGLE word in sequence — same staggered
+                    // fade as the surrounding text — instead of appearing all at
+                    // once before the typewriter starts. Treat the math root as
+                    // one reveal unit: block math (`.katex-display`) and inline
+                    // math (`.katex`). Apply the reveal to the whole element and
+                    // do NOT descend (its inner text must stay intact for KaTeX).
+                    const isMath = node.classList &&
+                        (node.classList.contains('katex-display') ||
+                         node.classList.contains('katex'));
+                    if (isMath) {
+                        node.classList.add('word-reveal');
+                        node.style.animationDelay = (wordIndex * msPerWord) + 'ms';
+                        wordSpans.push(node);
+                        wordIndex++;
+                        return;
+                    }
+                    Array.from(node.childNodes).forEach(walk);
+                }
+            }
+
+            walk(container);
+
+            // Reveal the container; words/maths inside stay invisible until
+            // their own per-element fade fires. Layout (and thus full DOM
+            // height) is resolved, but we DON'T report it — the ticker below
+            // grows the height line-by-line so the frame clips the tail.
+            container.style.opacity = '1';
+
+            const totalWords = wordSpans.length;
+            const bottomPadding = 8;   // matches #content breathing room
+            let startedCount = 0;
+            let endedCount = 0;
+
+            // Stop suppressing and settle to the true full height. Fires once
+            // the last word's fade has started (and again on completion) so
+            // any trailing block (math/code/table) is fully included.
+            function settleFullHeight() {
+                if (myGen !== wordRevealGeneration) return;
+                suppressAutoHeight = false;
+                requestAnimationFrame(() => {
+                    if (myGen !== wordRevealGeneration) return;
+                    const finalH = Math.max(document.body.scrollHeight, container.scrollHeight);
+                    if (finalH > lastReportedHeight) {
+                        lastReportedHeight = finalH;
+                        postContentHeight(finalH);
+                    }
+                });
+            }
+
+            if (totalWords === 0) {
+                settleFullHeight();
+                signalAnimationComplete(myGen);
+                return;
+            }
+
+            // Throttle native height posts to one per interval. Every post
+            // is a full SwiftUI relayout of the host list (cell resize +
+            // scroll re-anchor); posting per revealed line stacked those
+            // relayouts back-to-back on low-end devices. A trailing flush
+            // posts the last pending bottom so the frame never ends short
+            // of the reveal.
+            const HEIGHT_POST_INTERVAL_MS = 150;
+            let lastPostTime = 0;
+            let pendingBottom = 0;
+            let trailingTimer = null;
+
+            function postBottomThrottled(bottom) {
+                if (bottom <= lastReportedHeight) return;
+                const now = Date.now();
+                const elapsed = now - lastPostTime;
+                if (elapsed >= HEIGHT_POST_INTERVAL_MS) {
+                    lastPostTime = now;
+                    lastReportedHeight = bottom;
+                    postContentHeight(bottom);
+                    return;
+                }
+                pendingBottom = Math.max(pendingBottom, bottom);
+                if (trailingTimer) return;
+                trailingTimer = setTimeout(() => {
+                    trailingTimer = null;
+                    if (myGen !== wordRevealGeneration) return;
+                    if (pendingBottom > lastReportedHeight) {
+                        lastPostTime = Date.now();
+                        lastReportedHeight = pendingBottom;
+                        postContentHeight(pendingBottom);
+                    }
+                }, HEIGHT_POST_INTERVAL_MS - elapsed);
+            }
+
+            wordSpans.forEach(span => {
+                // Grow the reported height to this word's line as its fade
+                // STARTS (delay = wordIndex * msPerWord). Throttled — the
+                // frame steps down the page a beat behind the reveal and
+                // clips everything still to come.
+                span.addEventListener('animationstart', () => {
+                    if (myGen !== wordRevealGeneration) return;
+                    const cTop = container.getBoundingClientRect().top;
+                    const bottom = Math.round(span.getBoundingClientRect().bottom - cTop) + bottomPadding;
+                    postBottomThrottled(bottom);
+                    startedCount++;
+                    if (startedCount >= totalWords) settleFullHeight();
+                }, { once: true });
+
+                // Counter-based completion: signal native once EVERY word has
+                // finished its fade (robust to DOM-walk order vs. only
+                // watching the document-last span).
+                span.addEventListener('animationend', () => {
+                    if (myGen !== wordRevealGeneration) return;
+                    endedCount++;
+                    if (endedCount >= totalWords) signalAnimationComplete(myGen);
+                }, { once: true });
+            });
+
+            // Safety net if animationstart/end never fire (browser quirk /
+            // the pooled WebView was recycled mid-reveal): settle height +
+            // complete so the native side isn't left awaiting forever.
+            const fallbackDelay = totalWords * msPerWord + 600;
+            setTimeout(() => {
+                if (myGen !== wordRevealGeneration) return;
+                settleFullHeight();
+                signalAnimationComplete(myGen);
+            }, fallbackDelay);
+        }
+
+        function signalAnimationComplete(myGen) {
+            if (myGen !== undefined && myGen !== wordRevealGeneration) return;
+            if (animationCompleteSent) return;
+            animationCompleteSent = true;
+            if (window.webkit?.messageHandlers?.animationComplete) {
+                window.webkit.messageHandlers.animationComplete.postMessage(1);
+            }
+        }
+
+        function updateHeight() {
+            // While a word-reveal is in progress its per-word ticker owns
+            // height reporting (so the frame grows line-by-line and clips
+            // the unrevealed tail). Ignore other height sources until it
+            // finishes — otherwise we'd jump straight to full height and
+            // expose the whole skeleton at once.
+            if (suppressAutoHeight) return;
+            // Measure the body so we cover BOTH #content (frozen blocks)
+            // and #stream-tail (mutating tail). Was content.scrollHeight
+            // alone — that under-measured during streaming and the
+            // SwiftUI frame wouldn't grow as the tail filled.
+            setTimeout(() => {
+                if (suppressAutoHeight) return;
+                const height = document.body.scrollHeight;
+                if (window.webkit?.messageHandlers?.contentHeight) {
+                    window.webkit.messageHandlers.contentHeight.postMessage(height);
+                }
+            }, 100); // Adjust delay as needed
         }
 
         // Update height when images load and setup image tap handlers
@@ -110,6 +565,55 @@
             word-wrap: break-word;
             overflow-wrap: break-word;
             -webkit-text-size-adjust: none;
+        }
+
+        #content > *:first-child { margin-top: 0 !important; }
+        #content > *:last-child { margin-bottom: 0 !important; }
+
+        /* Streaming tail. Plain text appended per-token sits
+           here until a syntactic boundary fires and Swift calls
+           `promoteStreamTail` to move it into #content as parsed
+           markdown. Inherits typography so the visual transition from
+           "typing tail" → "committed block" is invisible. */
+        #stream-tail {
+            margin: 0;
+            padding: 0;
+            line-height: 1.5;
+            box-sizing: border-box;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+            -webkit-text-size-adjust: none;
+        }
+
+        /* Pending-fence visualization. While an unclosed code-fence or
+           LaTeX block is buffered, the tail is replaced with a single
+           <pre class="md-pending"> showing the raw buffer in monospace.
+           Once the closer arrives, Swift swaps to either real
+           syntax-highlighted code or KaTeX-rendered math. */
+        .md-pending {
+            font-family: ui-monospace, SFMono-Regular, Menlo, "Roboto Mono", monospace;
+            background: rgba(128, 128, 128, 0.08);
+            padding: 8px 10px;
+            border-radius: 4px;
+            margin: 4px 0;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+            font-size: 0.95em;
+        }
+
+        /* Word-by-word typewriter reveal (`.words` animation mode).
+           Each word starts invisible and fades in on the per-word
+           animation-delay ladder set in wrapAndRevealWords(). opacity-only
+           so layout never shifts and math/code/tables stay intact. */
+        @keyframes wordFadeIn {
+            from { opacity: 0; }
+            to   { opacity: 1; }
+        }
+        .word-reveal {
+            opacity: 0;
+            animation: wordFadeIn 0.06s ease-out forwards;
         }
 
         .katex {

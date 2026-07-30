@@ -10,30 +10,141 @@ import Down
 
 // MARK: - One-Go Rendering
 extension MarkdownLatexView {
-    /// Loads the KaTeX skeleton from bundle if not already loaded,
-    /// injecting the custom font & style.
-    func loadKatexTemplateIfNeeded() {
-        guard katexTemplate.isEmpty else { return }
-        
-        guard let templatePath = Bundle.module.url(forResource: "katex_template", withExtension: "html"),
-              let htmlTemplate = try? String(contentsOf: templatePath) else {
+
+    // MARK: - Per-process template caches
+    //
+    // The assembled `katexTemplate` depends on `themeConfig` (fontColor /
+    // backgroundColor / fontSize / fontFamily), so we can't hoist the
+    // whole template as a global `static let`. But two of its inputs ARE
+    // per-process invariants and were being recomputed on every fresh
+    // `ViewModel` (which used to happen on every cell scroll-off + back-in
+    // before Fix 1):
+    //
+    //   1. The raw `katex_template.html` bundle read — pure disk IO,
+    //      identical bytes every time.
+    //   2. The base64-encoded `@font-face` block — TTF base64 encoding
+    //      of a 50–200KB font file is the dominant cost in
+    //      `loadCustomFont()`. The encoded result only depends on the
+    //      font family name.
+    //
+    // Hoisting these alone shaves the steady-state cost of
+    // `loadKatexTemplateIfNeeded()` down to pure string interpolation +
+    // a single `replacingOccurrences` of `</head>`, even on a brand-new
+    // ViewModel (cache miss in the LRU store).
+    static let rawKatexTemplate: String = {
+        guard let path = Bundle.module.url(forResource: "katex_template", withExtension: "html"),
+              let html = try? String(contentsOf: path) else {
             fatalError("Unable to load KaTeX template.")
         }
-        
-        // Insert custom font & style
-        let fontFace = loadCustomFont()
+        return html
+    }()
+
+    /// Cache of @font-face CSS blocks keyed by font family. The base64
+    /// encoding of the TTF data was the expensive line in
+    /// `loadCustomFont()` — hoisted here so it runs at most once per
+    /// distinct font family per process. Guarded by a lock because
+    /// SwiftUI may construct `MarkdownLatexView` from off-main during
+    /// preview rendering on some Xcode versions.
+    private static var fontFaceCache: [String: String] = [:]
+    private static let fontFaceCacheLock = NSLock()
+
+    /// Returns a cached `@font-face { ... }` CSS block for the given
+    /// family. First call for a family encodes the TTF; subsequent calls
+    /// return the cached string. Falls back to a `local(...)` declaration
+    /// if the TTF can't be loaded from the main bundle (mirrors the
+    /// original `loadCustomFont()` fallback path).
+    static func cachedFontFace(forFamily family: String) -> String {
+        fontFaceCacheLock.lock()
+        defer { fontFaceCacheLock.unlock() }
+
+        if let cached = fontFaceCache[family] {
+            return cached
+        }
+
+        let block: String
+        if let fontURL = Bundle.main.url(forResource: family, withExtension: "ttf"),
+           let fontData = try? Data(contentsOf: fontURL) {
+            let base64Font = fontData.base64EncodedString()
+            block = """
+            @font-face {
+                font-family: '\(family)';
+                src: url(data:font/truetype;charset=utf-8;base64,\(base64Font)) format('truetype');
+                font-weight: normal;
+                font-style: normal;
+            }
+            """
+        } else {
+            debugPrint("Warning: Unable to load font \(family). Using system fonts.")
+            block = """
+            @font-face {
+                font-family: '\(family)';
+                src: local('-apple-system'), local('BlinkMacSystemFont'), local('Arial');
+            }
+            """
+        }
+        fontFaceCache[family] = block
+        return block
+    }
+
+    /// Loads the KaTeX skeleton from bundle if not already loaded,
+    /// injecting the custom font & style. Uses per-process caches for
+    /// the raw template + the base64-encoded @font-face block; only the
+    /// per-instance `<style>` CSS interpolation and the `</head>`
+    /// substitution run per call. Was ~300–500ms of disk-IO + base64 +
+    /// regex per fresh ViewModel; now ~sub-millisecond after first call.
+    func loadKatexTemplateIfNeeded() {
+        guard katexTemplate.isEmpty else { return }
+
+        let fontFace = Self.cachedFontFace(forFamily: themeConfig.fontFamily)
         let styles = generateStyles(fontFace: fontFace)
-        
-        // Replace </head> with <style>...</style></head>
-        let finalTemplate = htmlTemplate.replacingOccurrences(
-            of: "</head>",
-            with: "<style>\(styles)</style></head>"
+
+        katexTemplate = Self.assembleTemplate(
+            raw: Self.rawKatexTemplate,
+            styles: styles,
+            nonce: Self.makeCSPNonce()
         )
-        self.katexTemplate = finalTemplate
+        // Hoist onto the VM so a scroll-in remount seeds `@State` from it
+        // (no spinner flash while it re-assembles).
+        viewModel.katexTemplate = katexTemplate
+    }
+
+    /// A fresh, unguessable Content-Security-Policy nonce for a single
+    /// template load. The skeleton ships with a `__CSP_NONCE__`
+    /// placeholder in both the CSP `<meta>` and the inline renderer
+    /// `<script>` tag; substituting a per-load random value means the
+    /// renderer block is the ONLY inline script the engine will run.
+    /// Inline event handlers / `javascript:` URLs smuggled in via caller
+    /// content can't carry the nonce, so the engine refuses to execute
+    /// them — the engine-level half of the defense-in-depth pair with
+    /// the `sanitizeHTML` DOM scrub. 16 bytes from the system CSPRNG
+    /// (`SystemRandomNumberGenerator`), base64-encoded.
+    static func makeCSPNonce() -> String {
+        var rng = SystemRandomNumberGenerator()
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in bytes.indices { bytes[i] = UInt8.random(in: .min ... .max, using: &rng) }
+        return Data(bytes).base64EncodedString()
+    }
+
+    /// Pure, side-effect-free template assembly so it can be unit-tested
+    /// without constructing a `View`. Injects the per-instance `<style>`
+    /// block ahead of `</head>` and substitutes the CSP nonce placeholder
+    /// in both the `<meta>` policy and the inline `<script nonce=…>` tag.
+    static func assembleTemplate(raw: String, styles: String, nonce: String) -> String {
+        raw
+            .replacingOccurrences(of: "</head>", with: "<style>\(styles)</style></head>")
+            .replacingOccurrences(of: "__CSP_NONCE__", with: nonce)
     }
     
     /// One-go rendering with caching
     func renderAllContentAtOnceCached() {
+        // Already painted into this retained WebView's DOM — skip the re-inject
+        // on a scroll-in remount (it would repaint + re-post height: the
+        // flicker). A fresh/pooled WebView has `displayedContent == nil`.
+        guard viewModel.displayedContent != markdownContent else {
+            onLoadingComplete?(viewModel.renderedHTMLCache[markdownContent] ?? "")
+            return
+        }
+
         if let cachedHTML = viewModel.renderedHTMLCache[markdownContent] {
             // If we already generated final HTML for this Markdown, reuse it
             debugPrint("Using cached HTML for non-animated flow")
@@ -46,8 +157,11 @@ extension MarkdownLatexView {
         }
     }
     
-    /// Convert from Markdown & LaTeX -> final HTML
-    private func convertMarkdownToHTML(_ markdown: String) -> String {
+    /// Convert from Markdown & LaTeX -> final HTML.
+    /// Internal (not private) so the `.words` word-reveal path can reuse
+    /// the exact same full-content pipeline (LaTeX extract → table
+    /// preprocess → Down → LaTeX restore).
+    func convertMarkdownToHTML(_ markdown: String) -> String {
         // 1) Extract LaTeX
         let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: markdown)
         // 2) Pre-process tables (convert markdown tables to HTML since basic cmark doesn't support them)
@@ -71,8 +185,9 @@ extension MarkdownLatexView {
         return final
     }
     
-    /// Pre-process markdown tables and convert them to HTML since basic cmark doesn't support GFM tables
-    private func preprocessTablesInMarkdown(_ markdown: String) -> String {
+    /// Pre-process GFM tables to HTML (basic cmark doesn't support them).
+    /// Internal so all render paths share one implementation.
+    func preprocessTablesInMarkdown(_ markdown: String) -> String {
         let lines = markdown.components(separatedBy: .newlines)
         var processedLines: [String] = []
         var i = 0
@@ -104,7 +219,7 @@ extension MarkdownLatexView {
     }
     
     /// Process markdown content in a table cell
-    private func processTableCellMarkdown(_ cellContent: String) -> String {
+    func processTableCellMarkdown(_ cellContent: String) -> String {
         // Skip processing if cell is empty or only contains whitespace
         let trimmedContent = cellContent.trimmingCharacters(in: .whitespaces)
         guard !trimmedContent.isEmpty else { return cellContent }
@@ -130,7 +245,7 @@ extension MarkdownLatexView {
     }
     
     /// Convert a markdown table to HTML table
-    private func convertMarkdownTableToHTML(startingAt startIndex: Int, in lines: [String]) -> (html: String, consumedLines: Int) {
+    func convertMarkdownTableToHTML(startingAt startIndex: Int, in lines: [String]) -> (html: String, consumedLines: Int) {
         var tableRows: [String] = []
         var i = startIndex
         
@@ -203,6 +318,7 @@ extension MarkdownLatexView {
             if let error = error {
                 debugPrint("Error injecting HTML:", error)
             } else {
+                self.viewModel.displayedContent = self.markdownContent
                 self.onLoadingComplete?(html)
             }
         }

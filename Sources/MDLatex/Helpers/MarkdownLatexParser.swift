@@ -3,7 +3,6 @@
 //  MDLatex
 //
 //  Created by Kumar Shubham on 23/12/24.
-//  Enhanced by <Your Name Here>
 //
 
 import Foundation
@@ -68,19 +67,19 @@ struct MarkdownLatexParser {
     /// - Returns: The final string with the placeholders replaced by the original LaTeX.
     static func restoreLatexSegments(into html: String, latexSegments: [String]) -> String {
         var result = html
-        
+
         for (index, segment) in latexSegments.enumerated() {
             let originalPlaceholder = "<<<LATEX_\(index)>>>"
             let escapedPlaceholder = originalPlaceholder
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
-            
+
             // Try to replace both the original and escaped versions of the placeholder
             // This handles cases where placeholders are in HTML content (like table cells)
             result = result.replacingOccurrences(of: escapedPlaceholder, with: segment)
             result = result.replacingOccurrences(of: originalPlaceholder, with: segment)
         }
-        
+
         return result
     }
 }

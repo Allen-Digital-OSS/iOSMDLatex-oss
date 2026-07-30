@@ -105,7 +105,7 @@ extension MarkdownLatexView {
     
     private func scheduleAfterDelay(_ action: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + viewModel.animationConfig.chunkRenderingDuration,
+            deadline: .now() + animationConfig.chunkRenderingDuration,
             execute: action
         )
     }
@@ -144,7 +144,14 @@ extension MarkdownLatexView {
                 if (!content) throw new Error('Content element not found');
                 
                 const div = document.createElement('div');
-                div.innerHTML = `\(escapedHTML)`;
+                // Same XSS scrub as the template's other innerHTML sinks —
+                // chunk HTML is built from caller-supplied markdown via Down's
+                // raw-HTML passthrough, so strip handlers/dangerous tags
+                // before it touches the live DOM. `sanitizeHTML` is defined
+                // in the KaTeX skeleton; falls back to raw only if absent.
+                div.innerHTML = (typeof sanitizeHTML === 'function')
+                    ? sanitizeHTML(`\(escapedHTML)`)
+                    : `\(escapedHTML)`;
                 content.appendChild(div);
                 
                 renderMathInElement(div, {
@@ -154,7 +161,7 @@ extension MarkdownLatexView {
                     ],
                     throwOnError: false
                 });
-                
+
                 updateHeight();
                 return true;
             } catch (error) {
@@ -173,120 +180,11 @@ extension MarkdownLatexView {
             }
         }
     }
-    
-    /// Pre-process markdown tables and convert them to HTML since basic cmark doesn't support GFM tables
-    private func preprocessTablesInMarkdown(_ markdown: String) -> String {
-        let lines = markdown.components(separatedBy: .newlines)
-        var processedLines: [String] = []
-        var i = 0
-        
-        while i < lines.count {
-            let line = lines[i]
-            
-            // Check if this line looks like a table header (contains |)
-            if line.contains("|") && !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                // Look ahead to see if next line is a separator (contains | and -)
-                if i + 1 < lines.count {
-                    let nextLine = lines[i + 1]
-                    if nextLine.contains("|") && nextLine.contains("-") {
-                        // This looks like a markdown table, process it
-                        let (tableHTML, consumedLines) = convertMarkdownTableToHTML(startingAt: i, in: lines)
-                        processedLines.append(tableHTML)
-                        i += consumedLines
-                        continue
-                    }
-                }
-            }
-            
-            // Regular line, just add it
-            processedLines.append(line)
-            i += 1
-        }
-        
-        return processedLines.joined(separator: "\n")
-    }
-    
-    /// Process markdown content in a table cell
-    private func processTableCellMarkdown(_ cellContent: String) -> String {
-        // Skip processing if cell is empty or only contains whitespace
-        let trimmedContent = cellContent.trimmingCharacters(in: .whitespaces)
-        guard !trimmedContent.isEmpty else { return cellContent }
-        
-        // Use Down to process markdown in the cell content
-        let down = Down(markdownString: trimmedContent)
-        do {
-            let cellHTML = try down.toHTML([
-                .validateUTF8,
-                .smart,
-                .unsafe
-            ])
-            // Remove the wrapping <p> tags that Down adds for inline content
-            let cleanHTML = cellHTML
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "^<p>", with: "", options: .regularExpression)
-                .replacingOccurrences(of: "</p>$", with: "", options: .regularExpression)
-            return cleanHTML
-        } catch {
-            // If markdown processing fails, return original content
-            return cellContent
-        }
-    }
-    
-    /// Convert a markdown table to HTML table
-    private func convertMarkdownTableToHTML(startingAt startIndex: Int, in lines: [String]) -> (html: String, consumedLines: Int) {
-        var tableRows: [String] = []
-        var i = startIndex
-        
-        // Process header
-        if i < lines.count {
-            let headerLine = lines[i]
-            let headerCells = headerLine.components(separatedBy: "|")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            
-            if !headerCells.isEmpty {
-                let headerHTML = headerCells.map { "<th>\(processTableCellMarkdown($0))</th>" }.joined()
-                tableRows.append("<tr>\(headerHTML)</tr>")
-                i += 1
-            }
-        }
-        
-        // Skip separator line (if exists)
-        if i < lines.count && lines[i].contains("-") && lines[i].contains("|") {
-            i += 1
-        }
-        
-        // Process data rows
-        while i < lines.count {
-            let line = lines[i]
-            if line.contains("|") && !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                let dataCells = line.components(separatedBy: "|")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                
-                if !dataCells.isEmpty {
-                    let dataHTML = dataCells.map { "<td>\(processTableCellMarkdown($0))</td>" }.joined()
-                    tableRows.append("<tr>\(dataHTML)</tr>")
-                    i += 1
-                } else {
-                    break
-                }
-            } else {
-                break
-            }
-        }
-        
-        let tableHTML = """
-        <table>
-        <thead>
-        \(tableRows.first ?? "")
-        </thead>
-        <tbody>
-        \(tableRows.dropFirst().joined(separator: "\n"))
-        </tbody>
-        </table>
-        """
-        
-        return (tableHTML, i - startIndex)
-    }
+
+    // Table preprocessing (`preprocessTablesInMarkdown` and helpers) lives
+    // on the one-shot extension in `MarkdownLatex+WithoutAnimation.swift`
+    // as `internal`, shared by every render path — this chunk path, the
+    // one-shot path, and `.token` streaming promote. The previously
+    // duplicated private copies here were removed to keep a single source
+    // of truth.
 }

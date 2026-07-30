@@ -9,14 +9,35 @@ import SwiftUI
 
 // MARK: - Fluent Modifiers
 extension MarkdownLatexView {
-    /// Toggles animation config for chunk-based rendering
+    /// Toggles animation config for chunk-based rendering.
+    /// Legacy convenience — defaults `mode` to `.chunk`. Prefer
+    /// `animation(_:)` to pass a full config (mode + msPerWord).
     @discardableResult
     func animationEnabled(_ value: Bool, chunkRenderingDuration: TimeInterval = 0.3) -> Self {
-        let view = self
-        view.viewModel.animationConfig = AnimationConfiguration(isEnabled: value, chunkRenderingDuration: chunkRenderingDuration)
+        var view = self
+        view.animationConfig = AnimationConfiguration(isEnabled: value, chunkRenderingDuration: chunkRenderingDuration)
+        return view
+    }
+
+    /// Sets the full animation configuration, preserving `mode` and
+    /// `msPerWord`. `MDLatex.render(animation:)` routes through this so
+    /// callers' `.token` / `.words` selections actually reach the view.
+    @discardableResult
+    func animation(_ config: AnimationConfiguration) -> Self {
+        var view = self
+        view.animationConfig = config
         return view
     }
     
+    /// `.token` mode: marks the stream complete so the residual tail is
+    /// force-committed and `onComplete` fires. No-op otherwise.
+    @discardableResult
+    func streamingComplete(_ value: Bool) -> Self {
+        var view = self
+        view.isStreamingComplete = value
+        return view
+    }
+
     /// Sets the desired content width
     @discardableResult
     func contentWidth(_ value: CGFloat) -> Self {
@@ -56,8 +77,8 @@ extension MarkdownLatexView {
                             fontSize: CGFloat,
                             fontFamily: String,
                             userInteractionEnabled: Bool) -> Self {
-        let view = self
-        view.viewModel.themeConfig = ThemeConfiguration(
+        var view = self
+        view.themeConfig = ThemeConfiguration(
             backgroundColor: backgroundColor,
             fontColor: fontColor,
             fontSize: fontSize,

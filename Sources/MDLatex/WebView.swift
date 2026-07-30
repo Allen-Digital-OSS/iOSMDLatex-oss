@@ -13,6 +13,12 @@ struct WebView: UIViewRepresentable {
     
     /// The initial HTML (typically the KaTeX skeleton).
     let htmlContent: String
+
+    /// Whether `webViewRef` already has the skeleton + content loaded (a
+    /// scroll-in reuse, not a fresh mount). When true, `makeUIView` reattaches
+    /// handlers but skips the skeleton reload that would blank the retained
+    /// DOM and spawn a new WebContent process (the scroll flicker + RBS churn).
+    let isWebViewLoaded: Bool
     
     /// Whether chunk-based animation is enabled (affects how contentHeight changes).
     let isAnimationEnabled: Bool
@@ -28,7 +34,11 @@ struct WebView: UIViewRepresentable {
     
     /// Called when an image is tapped, providing the image URL.
     var onImageTapped: ((String) -> Void)?
-    
+
+    /// Called when the `.words` word-reveal animation has fully finished
+    /// (JS posts `animationComplete` after the last word's fade ends).
+    var onAnimationComplete: (() -> Void)?
+
     /// Called once the WebView finishes loading the initial skeleton.
     var onWebViewReady: (() -> Void)?
     
@@ -45,32 +55,67 @@ struct WebView: UIViewRepresentable {
     
     // MARK: - Create and configure WKWebView
     func makeUIView(context: Context) -> WKWebView {
-        let contentController = WKUserContentController()
-        // Register the coordinator for "contentHeight" messages from JS
-        contentController.add(context.coordinator, name: "contentHeight")
-        // Register the coordinator for "imageTapped" messages from JS
-        contentController.add(context.coordinator, name: "imageTapped")
-        
-        let webConfiguration = WKWebViewConfiguration()
-        webConfiguration.userContentController = contentController
-        
-        let webView = WKWebView(frame: .zero, configuration: webConfiguration)
+        // Reuse the VM-owned WebView (pooled + retained across scroll via the
+        // VM store) instead of allocating a fresh one each mount. The old path
+        // discarded `webViewRef`, built a new WKWebView, reloaded KaTeX, and
+        // overwrote the binding on EVERY scroll-in — a new WebContent process
+        // + skeleton reload + re-inject per cell (the flicker + RBS churn).
+        let webView = webViewRef
+
+        // (Re)attach handlers + delegate. `dismantleUIView` strips them on
+        // scroll-off to break the retain cycle, and a fresh pooled WebView has
+        // none; remove-first keeps it idempotent.
+        let controller = webView.configuration.userContentController
+        for name in ["contentHeight", "imageTapped", "animationComplete"] {
+            controller.removeScriptMessageHandler(forName: name)
+            controller.add(context.coordinator, name: name)
+        }
         webView.navigationDelegate = context.coordinator
-        // Decide whether user can interact with the content:
         webView.isUserInteractionEnabled = themeConfig.userInteractionEnabled
         webView.scrollView.isScrollEnabled = false
         webView.isOpaque = false
-        
-        // Sync the reference back to the parent
-        DispatchQueue.main.async {
-            webViewRef = webView
+        // Clip the unrevealed tail during `.words` reveal: the DOM stays
+        // full-height while the reported height grows per line.
+        webView.clipsToBounds = true
+        webView.scrollView.clipsToBounds = true
+
+        if isWebViewLoaded {
+            // Skeleton + content already in the DOM — don't reload (would blank
+            // it + churn a process). Signal ready so `.token` reconciles any
+            // off-screen delta; the static path skips the redundant re-inject
+            // (see `displayedContent`).
+            DispatchQueue.main.async { onWebViewReady?() }
+        } else {
+            // Fresh WebView — load the skeleton; `didFinish` fires onWebViewReady.
+            // The bundle resource dir as base URL resolves the template's
+            // relative `KatexAssets/…` script/css/font references to the
+            // vendored KaTeX dist — no network, no CDN stall on fresh loads.
+            webView.loadHTMLString(htmlContent, baseURL: Bundle.module.resourceURL)
         }
-        
-        // Load the initial KaTeX skeleton or HTML content
-        webView.loadHTMLString(htmlContent, baseURL: nil)
         return webView
     }
-    
+
+    // MARK: - Teardown
+    //
+    // `WKUserContentController.add(_:name:)` retains its handler STRONGLY. Here
+    // the handler is the Coordinator, which holds `parent` (this WebView value),
+    // whose `@Binding`s point back at the owning ViewModel — and the ViewModel
+    // holds the WKWebView. That forms a retain cycle:
+    //   WKWebView → configuration → userContentController → Coordinator
+    //            → parent(WebView) → $webViewRef → ViewModel → WKWebView
+    // so neither the WKWebView (a scarce WebContent process) nor the VM ever
+    // deallocates. A long-lived list then accumulates content processes until renders
+    // start blanking out / the app is jetsammed. SwiftUI calls this when it tears
+    // the representable down; removing the handlers breaks the cycle.
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        let controller = uiView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "contentHeight")
+        controller.removeScriptMessageHandler(forName: "imageTapped")
+        controller.removeScriptMessageHandler(forName: "animationComplete")
+        uiView.navigationDelegate = nil
+        uiView.stopLoading()
+    }
+
     // MARK: - Coordinator
     class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         
@@ -94,22 +139,31 @@ struct WebView: UIViewRepresentable {
         // This handles messages from JS like {name: "contentHeight", body: <some CGFloat>}
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "contentHeight", let height = message.body as? CGFloat {
-                print("Received WebView height:", height)
                 DispatchQueue.main.async {
-                    // Animate height changes if chunk rendering
-                    if self.parent.isAnimationEnabled {
-                        withAnimation {
-                            self.parent.contentHeight = height
-                        }
-                    } else {
-                        self.parent.contentHeight = height
+                    // Ignore no-op height posts. KaTeX calls `updateHeight()`
+                    // repeatedly (on didFinish, once per streamed chunk, and on
+                    // relayout), and each post mutates `contentHeight` — a
+                    // SwiftUI state change that relayouts the cell and makes the
+                    // host list re-measure + re-anchor its scroll position. When
+                    // the value hasn't actually changed this is pure churn (the
+                    // "renders multiple times on scroll" + re-anchor-ladder
+                    // thrash). Only react to a real height delta. Genuine growth
+                    // during chunk animation (49 → 105 → 455…) still passes.
+                    guard abs(self.parent.contentHeight - height) > 0.5 else { return }
+                    debugPrint("Received WebView height:", height)
+                    self.parent.contentHeight = height
+                    if !self.parent.isAnimationEnabled {
                         self.parent.webViewRef.setNeedsLayout()
                     }
                 }
             } else if message.name == "imageTapped", let imageUrl = message.body as? String {
-                print("Image tapped with URL:", imageUrl)
+                debugPrint("Image tapped with URL:", imageUrl)
                 DispatchQueue.main.async {
                     self.parent.onImageTapped?(imageUrl)
+                }
+            } else if message.name == "animationComplete" {
+                DispatchQueue.main.async {
+                    self.parent.onAnimationComplete?()
                 }
             }
         }

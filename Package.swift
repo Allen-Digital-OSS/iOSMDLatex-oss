@@ -1,5 +1,5 @@
 // swift-tools-version: 5.7
-// MDLatex v2.0.1 - Enhanced table support for LaTeX and Markdown
+// MDLatex v2.2.0
 import PackageDescription
 
 let package = Package(
@@ -22,7 +22,8 @@ let package = Package(
             name: "MDLatex",
             dependencies: ["Down"],
             resources: [
-                .process("Resources") // Include HTML templates or other assets
+                .process("Resources"), // Include HTML templates or other assets
+                .copy("KatexAssets")
             ]
         ),
         .testTarget(
