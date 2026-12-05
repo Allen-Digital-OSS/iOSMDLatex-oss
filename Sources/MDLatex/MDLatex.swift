@@ -1,6 +1,12 @@
 import SwiftUI
 
-/// `MDLatex` provides a SwiftUI interface for rendering Markdown and LaTeX content with customizable themes and animations.
+/// Renders Markdown with LaTeX math in SwiftUI.
+///
+/// ```swift
+/// MDLatex.render(markdown: "Euler: \\(e^{i\\pi} + 1 = 0\\)", cellKey: "\(message.id)")
+/// ```
+///
+/// Math is written `\(inline\)` or `\[display\]`; `$` is not a delimiter.
 public enum MDLatex {
 
     /// Renders Markdown and LaTeX content within a SwiftUI view.
@@ -8,8 +14,13 @@ public enum MDLatex {
     ///   - markdown: The Markdown content to render.
     ///   - theme: The theme configuration for customizing the appearance. Defaults to `ThemeConfiguration()`.
     ///     Pass `theme.with(style: mySkin)` to draw the reply with a skin your app supplies — see `RenderStyle`.
-    ///   - animation: The animation configuration for controlling chunk rendering. Defaults to `AnimationConfiguration()`.
-    ///   - width: The width of the rendered view. Defaults to the full screen width.
+    ///   - animation: How the content appears: in one pass (the default,
+    ///     `AnimationConfiguration()`), block by block (`.chunk`), streamed
+    ///     (`.token`) or word by word (`.words`). See `AnimationMode`.
+    ///   - width: The width to lay the content out at, in points. `nil`
+    ///     (the default) uses the screen width; pass your container's width
+    ///     in split view, Stage Manager or a padded row. A non-finite or
+    ///     non-positive width is treated as `nil`.
     ///   - cellKey: Stable id of the logical cell (e.g. `"\(message.id)"`) so
     ///     the same WebView + pre-loaded KaTeX skeleton is reused across
     ///     scroll-off/on. **Must be unique per visible instance**: two views
@@ -25,15 +36,21 @@ public enum MDLatex {
     ///   - onHeightChange: Called on the main thread whenever the measured
     ///     content height changes. Persist it with the message to pass back
     ///     as `estimatedHeight` next time.
-    ///   - onComplete: A callback executed when the rendering completes.
-    ///   - onChunkRendered: A callback executed after each chunk of Markdown content is rendered.
-    ///   - onImageTapped: A callback executed when an image in the content is tapped, providing the image URL.
+    ///   - onComplete: Called on the main thread once the content is shown.
+    ///     Treat it as a signal: the argument is the rendered HTML **before**
+    ///     sanitizing in the one-pass mode (never insert it into another web
+    ///     view as is), empty in `.chunk` and `.words`, and the complete
+    ///     markdown in `.token`.
+    ///   - onChunkRendered: `.chunk` mode only: called with each block's
+    ///     markdown and its index after the block is shown.
+    ///   - onImageTapped: Called with the URL of a tapped image. Only
+    ///     `https:` and `data:image/` URLs are delivered.
     /// - Returns: A SwiftUI `View` displaying the rendered content.
     public static func render(
         markdown: String,
         theme: ThemeConfiguration = ThemeConfiguration(),
         animation: AnimationConfiguration = AnimationConfiguration(),
-        width: CGFloat = UIScreen.main.bounds.width,
+        width: CGFloat? = nil,
         cellKey: String? = nil,
         isStreamComplete: Bool = false,
         estimatedHeight: CGFloat? = nil,
@@ -76,7 +93,7 @@ private struct MarkdownLatexHost: View {
     let markdown: String
     let theme: ThemeConfiguration
     let animation: AnimationConfiguration
-    let width: CGFloat
+    let width: CGFloat?
     let cellKey: String?
     let isStreamComplete: Bool
     let estimatedHeight: CGFloat?
@@ -91,7 +108,7 @@ private struct MarkdownLatexHost: View {
         let key = resolvedCellKey
         MarkdownLatexView(
             markdownContent: markdown,
-            width: width,
+            width: Self.layoutWidth(width),
             cellKey: key,
             themeConfig: theme,
             estimatedHeight: estimatedHeight
@@ -107,6 +124,13 @@ private struct MarkdownLatexHost: View {
         // state (measured height, chunk progress) starts fresh with that
         // key's view model instead of carrying over the previous reply's.
         .id(key)
+    }
+
+    /// The caller's width when it is usable, else the screen's.
+    @MainActor
+    static func layoutWidth(_ width: CGFloat?) -> CGFloat {
+        if let width, width.isFinite, width > 0 { return width }
+        return UIScreen.main.bounds.width
     }
 
     /// Caller key wins; else this view instance's own key.

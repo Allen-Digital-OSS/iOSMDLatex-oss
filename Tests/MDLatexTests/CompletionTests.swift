@@ -84,12 +84,12 @@ final class CompletionTests: XCTestCase {
     func testARemountOfCompletedContentDoesNotCompleteAgain() {
         let viewModel = MarkdownLatexView.ViewModel(pool: WebViewPool(maxPoolSize: 1, observesMemoryWarnings: false))
         var completions = 0
-        makeView("Hello", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("")
+        makeView("Hello", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("", for: "Hello")
         // The row scrolls away and back: a fresh view on the same renderer.
-        makeView("Hello", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("")
+        makeView("Hello", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("", for: "Hello")
         XCTAssertEqual(completions, 1)
 
-        makeView("Edited", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("")
+        makeView("Edited", viewModel: viewModel) { _ in completions += 1 }.deliverCompletion("", for: "Edited")
         XCTAssertEqual(completions, 2, "new content completes")
     }
 
@@ -98,7 +98,7 @@ final class CompletionTests: XCTestCase {
         viewModel.isWebViewReady = true
         var completions = 0
         let view = makeView("", viewModel: viewModel) { _ in completions += 1 }
-        view.deliverCompletion("")
+        view.deliverCompletion("", for: "")
         XCTAssertEqual(completions, 1)
 
         // An empty reply has nothing to reveal: it completes right away,

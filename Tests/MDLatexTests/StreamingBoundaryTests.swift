@@ -164,4 +164,39 @@ final class StreamingBoundaryTests: XCTestCase {
         XCTAssertEqual(detectBoundary(buffer: "Consider \\[\nx = 1\n\n", pending: nil),
                        .fenceOpen(.latexBlock))
     }
+
+    // MARK: - Closing a pending fence uses the opening rule
+
+    func testInlineMathClosedAndReopenedInOneDeltaStaysPending() {
+        XCTAssertNil(detectBoundary(buffer: #"Let \(a\) and \(b+c"#, pending: .latexInline),
+                     "the second \\( is still open")
+        XCTAssertEqual(detectBoundary(buffer: #"Let \(a\) and \(b+c\)"#, pending: .latexInline), .fenceClose)
+    }
+
+    func testCodeFenceClosedAndReopenedInOneDeltaStaysPending() {
+        XCTAssertNil(detectBoundary(buffer: "```\nx\n```\n\n```\ny", pending: .code))
+        XCTAssertEqual(detectBoundary(buffer: "```\nx\n```\n\n```\ny\n```", pending: .code), .fenceClose)
+    }
+
+    func testClosedInlineMathAloneIsNotABoundary() {
+        // After a pending `\(` closes, the engine re-runs detection with no
+        // pending fence; mid-paragraph that must not commit the block.
+        XCTAssertNil(detectBoundary(buffer: #"We have \(a\) and more"#, pending: nil))
+    }
+
+    // MARK: - Deltas
+
+    func testDeltaIsComputedOnUTF8SoSplitGraphemesStillAppend() {
+        XCTAssertEqual(streamingDelta(from: "cafe", to: "cafe\u{301}!"), "\u{301}!")
+        XCTAssertEqual(streamingDelta(from: "क", to: "कि"), "\u{093F}")           // Devanagari vowel sign
+        XCTAssertEqual(streamingDelta(from: "🇮", to: "🇮🇳"), "🇳")                 // half a flag
+        XCTAssertEqual(streamingDelta(from: "👩", to: "👩\u{200D}💻"), "\u{200D}💻") // ZWJ sequence
+    }
+
+    func testDeltaIsNilForAnEditAndEmptyForNoChange() {
+        XCTAssertNil(streamingDelta(from: "abc", to: "abd"))
+        XCTAssertNil(streamingDelta(from: "abc", to: "ab"))
+        XCTAssertEqual(streamingDelta(from: "abc", to: "abc"), "")
+        XCTAssertEqual(streamingDelta(from: "", to: "abc"), "abc")
+    }
 }

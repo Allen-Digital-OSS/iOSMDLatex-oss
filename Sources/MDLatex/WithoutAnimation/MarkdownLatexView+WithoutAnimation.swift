@@ -81,7 +81,7 @@ extension MarkdownLatexView {
             guard let file, let src = Self.fontSource(for: file, root: root) else { return nil }
             return (file, src)
         }.first
-        let quotedFamily = family.replacingOccurrences(of: "'", with: "\\'")
+        let quotedFamily = cssStringContent(family)
         if let served {
             // Real bold for headings / <strong> when the family has one;
             // see "Bold counterpart" in MarkdownLatexView+Font+CSS.swift.
@@ -124,7 +124,8 @@ extension MarkdownLatexView {
             raw: rawKatexTemplate,
             styles: generateStyles(theme: theme, fontFace: fontFace),
             nonce: makeCSPNonce(),
-            style: theme.style
+            style: theme.style,
+            allowsRemoteImages: theme.allowsRemoteImages
         )
         viewModel.templateSignature = signature
         return true
@@ -134,8 +135,8 @@ extension MarkdownLatexView {
     /// cell (e.g. the same cellKey now asks for a different skin) —
     /// otherwise the first theme a cell was rendered with would be served
     /// forever from the VM cache — and re-renders the view.
-    func loadKatexTemplateIfNeeded() {
-        if Self.assembleTemplateIfNeeded(into: viewModel, theme: themeConfig) {
+    func loadKatexTemplateIfNeeded(theme: ThemeConfiguration? = nil) {
+        if Self.assembleTemplateIfNeeded(into: viewModel, theme: theme ?? themeConfig) {
             viewModel.objectWillChange.send()
         }
     }
@@ -161,17 +162,20 @@ extension MarkdownLatexView {
     /// without constructing a `View`.
     ///
     /// The trusted placeholders (`__CSP_NONCE__` in the CSP `<meta>` and
-    /// every `<script>` tag, `__BODY_CLASS__` on `<body>`) are substituted
+    /// every `<script>` tag, `__BODY_CLASS__` on `<body>`,
+    /// `__IMG_SRC_REMOTE__` in the CSP's `img-src`) are substituted
     /// in the raw skeleton first. Then the skin's tags (`RenderStyle`,
     /// script carrying the same nonce) and the theme `<style>` are spliced
     /// in at the `<!--MDL:SKIN-->` / `<!--MDL:THEME-->` markers — each
     /// exactly once, and after every other substitution, so nothing in a
     /// skin's or theme's text is ever rescanned or substituted.
     static func assembleTemplate(raw: String, styles: String, nonce: String,
-                                 style: RenderStyle = .standard) -> String {
+                                 style: RenderStyle = .standard,
+                                 allowsRemoteImages: Bool = true) -> String {
         let base = raw
             .replacingOccurrences(of: "__CSP_NONCE__", with: nonce)
             .replacingOccurrences(of: "__BODY_CLASS__", with: style.name)
+            .replacingOccurrences(of: "__IMG_SRC_REMOTE__", with: allowsRemoteImages ? "https: " : "")
         guard let skin = base.range(of: skinSentinel),
               let theme = base.range(of: themeSentinel, range: skin.upperBound..<base.endIndex) else {
             if !raw.isEmpty { MDLatexLog.error("KaTeX template is missing its skin/theme markers") }
@@ -186,24 +190,24 @@ extension MarkdownLatexView {
     }
     
     /// One-go rendering with caching
-    func renderAllContentAtOnceCached() {
+    func renderAllContentAtOnceCached(_ content: String) {
         // Already painted into this retained WebView's DOM — skip the re-inject
         // on a scroll-in remount (it would repaint + re-post height: the
         // flicker). A fresh/pooled WebView has `displayedContent == nil`.
-        guard viewModel.displayedContent != markdownContent else {
-            deliverCompletion(viewModel.renderedHTMLCache[markdownContent] ?? "")
+        guard viewModel.displayedContent != content else {
+            deliverCompletion(viewModel.renderedHTMLCache[content] ?? "", for: content)
             return
         }
 
-        if let cachedHTML = viewModel.renderedHTMLCache[markdownContent] {
+        if let cachedHTML = viewModel.renderedHTMLCache[content] {
             // If we already generated final HTML for this Markdown, reuse it
             MDLatexLog.debug("Using cached HTML")
-            injectAllContentIntoWebView(cachedHTML)
+            injectAllContentIntoWebView(cachedHTML, for: content)
         } else {
             // Convert from Markdown -> final HTML, store in cache, then inject
-            let finalHTML = convertMarkdownToHTML(markdownContent)
-            viewModel.renderedHTMLCache[markdownContent] = finalHTML
-            injectAllContentIntoWebView(finalHTML)
+            let finalHTML = convertMarkdownToHTML(content)
+            viewModel.renderedHTMLCache[content] = finalHTML
+            injectAllContentIntoWebView(finalHTML, for: content)
         }
     }
     
@@ -212,23 +216,25 @@ extension MarkdownLatexView {
     /// the exact same full-content pipeline (LaTeX extract → table
     /// preprocess → Down → LaTeX restore).
     func convertMarkdownToHTML(_ markdown: String) -> String {
-        // 1) Extract LaTeX
-        let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: markdown)
-        // 2) Pre-process tables (convert markdown tables to HTML since basic cmark doesn't support them)
+        convertMarkdownToHTMLIfPossible(markdown) ?? ""
+    }
+
+    /// The one Markdown + LaTeX → HTML pipeline every render path uses
+    /// (one-shot, `.chunk`, `.token` promote, `.words`): extract LaTeX to
+    /// placeholders → convert pipe tables → Down → restore the LaTeX,
+    /// HTML-escaped. `nil` when Down fails.
+    func convertMarkdownToHTMLIfPossible(_ markdown: String) -> String? {
+        let (strippedMarkdown, latexSegments, token) = MarkdownLatexParser.extractLatexSegments(from: markdown)
+        // cmark has no table extension, so pipe tables become HTML first.
         let processedMarkdown = preprocessTablesInMarkdown(strippedMarkdown)
-        // 3) Convert processed Markdown -> HTML
-        let down = Down(markdownString: processedMarkdown)
         let markdownHTML: String
         do {
-            // Enable available Down options (basic cmark, no GFM tables yet)
-            markdownHTML = try down.toHTML(MarkdownLatexParser.downOptions)
+            markdownHTML = try Down(markdownString: processedMarkdown).toHTML(MarkdownLatexParser.downOptions)
         } catch {
-            MDLatexLog.error("Markdown render failed: \(error)")
-            return ""
+            MDLatexLog.error("Markdown render failed (\(markdown.utf8.count) bytes): \(error)")
+            return nil
         }
-        // 4) Re-inject LaTeX into the HTML
-        let final = MarkdownLatexParser.restoreLatexSegments(into: markdownHTML, latexSegments: latexSegments)
-        return final
+        return MarkdownLatexParser.restoreLatexSegments(into: markdownHTML, latexSegments: latexSegments, token: token)
     }
     
     /// Pre-process GFM tables to HTML (basic cmark doesn't support them).
@@ -354,10 +360,10 @@ extension MarkdownLatexView {
     }
     
     /// Calls `renderAllContent(html)` in the KaTeX skeleton to replace <div id="content"> with final HTML
-    private func injectAllContentIntoWebView(_ html: String) {
+    private func injectAllContentIntoWebView(_ html: String, for content: String) {
         guard !html.isEmpty else {
             // Nothing to show: done.
-            deliverCompletion("")
+            deliverCompletion("", for: content)
             return
         }
         let escapedHTML = escapeForJavaScript(html)
@@ -371,10 +377,10 @@ extension MarkdownLatexView {
             if let error = error {
                 // The host still hears that rendering is over.
                 MDLatexLog.error("HTML injection failed: \(error)")
-                self.deliverCompletion("")
+                self.deliverCompletion("", for: content)
             } else {
-                self.viewModel.displayedContent = self.markdownContent
-                self.deliverCompletion(html)
+                self.viewModel.displayedContent = content
+                self.deliverCompletion(html, for: content)
             }
         }
     }

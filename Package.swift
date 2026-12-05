@@ -1,5 +1,4 @@
 // swift-tools-version: 5.7
-// MDLatex v3.1.0 - Inline math on the text baseline, single newlines as line breaks
 import PackageDescription
 
 let package = Package(
@@ -14,17 +13,18 @@ let package = Package(
         ),
     ],
     dependencies: [
-        // Add any dependencies your package requires
-        .package(url: "https://github.com/johnxnguyen/Down.git", .upToNextMajor(from: "0.11.0")) // Markdown parsing
+        // Markdown parsing (cmark).
+        .package(url: "https://github.com/johnxnguyen/Down.git", .upToNextMajor(from: "0.11.0")),
     ],
     targets: [
         .target(
             name: "MDLatex",
             dependencies: ["Down"],
             resources: [
-                .process("Resources"), // Include HTML templates or other assets
-                .copy("KatexAssets"),
-                .copy("Fonts")  // Default-theme face: Plus Jakarta Sans Medium (OFL)
+                .process("Resources"),                // katex_template.html
+                .copy("KatexAssets"),                 // KaTeX 0.16.22, auto-render, mhchem, woff2 fonts
+                .copy("Fonts"),                       // default theme face: Plus Jakarta Sans Medium (OFL 1.1)
+                .copy("PrivacyInfo.xcprivacy"),       // no tracking, no data collected, no required-reason APIs
             ]
         ),
         .testTarget(

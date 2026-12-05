@@ -60,8 +60,8 @@ final class InlineMathBaselineTests: XCTestCase {
     /// must hang below that baseline; with the old CSS the whole formula's
     /// bottom edge was pinned to it.
     private let baselineProbe = #"""
-    renderAllContent(String.raw`<p id="line">Ratio \(\frac{k_{35}}{k_{34}} > 1\) holds.</p>`);
-    const line = document.getElementById('line');
+    renderAllContent(String.raw`<p data-t="line">Ratio \(\frac{k_{35}}{k_{34}} > 1\) holds.</p>`);
+    const line = document.querySelector("[data-t=line]");
     const katexEl = line.querySelector('.katex');
     const marker = document.createElement('span');
     marker.style.cssText = 'display:inline-block;width:0;height:0;';

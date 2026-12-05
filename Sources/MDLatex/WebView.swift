@@ -346,21 +346,36 @@ struct WebView: UIViewRepresentable {
             parent.onWebViewReady?()  // Let the parent start injecting content
         }
 
-        /// A rendered reply is content, not a browser. A tapped link would
-        /// load the remote page inside the reply, where it could post to the
-        /// reply's message handlers, so only the renderer's own loads go
-        /// through: the skeleton and its reloads (`.other`, `.reload`).
-        static func policy(for navigationType: WKNavigationType) -> WKNavigationActionPolicy {
-            switch navigationType {
-            case .other, .reload: return .allow
-            default: return .cancel
+        /// A rendered reply is content, not a browser. A tapped link, a
+        /// `<meta http-equiv=refresh>` or a script-set `location` would load
+        /// another page inside the reply, where it could post to the reply's
+        /// message handlers. Only the renderer's own loads go through: the
+        /// skeleton and its reloads (main frame, at `skeletonURL`) and the
+        /// pool's cleanup load (`about:blank`, exactly).
+        static func policy(for navigationType: WKNavigationType, url: URL?, isMainFrame: Bool,
+                           skeletonURL: URL? = MarkdownLatexView.resourceBaseURL) -> WKNavigationActionPolicy {
+            guard isMainFrame, navigationType == .other || navigationType == .reload, let url else { return .cancel }
+            if url.absoluteString == "about:blank" { return .allow }
+            if let skeletonURL, url.isFileURL, skeletonURL.isFileURL,
+               url.standardizedFileURL.path == skeletonURL.standardizedFileURL.path,
+               url.fragment == nil, url.query == nil {
+                return .allow
             }
+            return .cancel
         }
 
+        // Exposed to Objective-C by selector explicitly: WebKit finds the
+        // delegate method by selector, and if this signature ever drifts from
+        // the SDK's (e.g. `@MainActor @Sendable` on the handler under Swift 6)
+        // a merely "nearly matching" method would silently stop being called
+        // and every navigation would be allowed.
+        @objc(webView:decidePolicyForNavigationAction:decisionHandler:)
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            let policy = Self.policy(for: navigationAction.navigationType)
+            let policy = Self.policy(for: navigationAction.navigationType,
+                                     url: navigationAction.request.url,
+                                     isMainFrame: navigationAction.targetFrame?.isMainFrame ?? false)
             if policy == .cancel {
                 MDLatexLog.debug("Blocked a navigation from rendered content")
             }
@@ -378,6 +393,16 @@ struct WebView: UIViewRepresentable {
 
         // MARK: Messages
 
+        /// Only `https:` and `data:image/` URLs reach `onImageTapped`. The
+        /// page is untrusted content: an `<img src="tel:…">`, `file:` or
+        /// `myapp://` URL loads nothing (CSP), but a host that opens the
+        /// tapped URL would still follow it.
+        static func isTappableImageURL(_ string: String) -> Bool {
+            guard let scheme = URL(string: string)?.scheme?.lowercased() else { return false }
+            if scheme == "https" { return true }
+            return scheme == "data" && string.lowercased().hasPrefix("data:image/")
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "contentHeight", let report = HeightReport(messageBody: message.body) {
                 DispatchQueue.main.async {
@@ -393,7 +418,8 @@ struct WebView: UIViewRepresentable {
                         self.webView?.setNeedsLayout()
                     }
                 }
-            } else if message.name == "imageTapped", let imageUrl = message.body as? String {
+            } else if message.name == "imageTapped", let imageUrl = message.body as? String,
+                      Self.isTappableImageURL(imageUrl) {
                 MDLatexLog.debug("Image tapped")
                 DispatchQueue.main.async {
                     self.parent.onImageTapped?(imageUrl)
@@ -501,9 +527,17 @@ struct HeightGate {
         isOpen = true
     }
 
+    /// The tallest height a reply reports. Content can ask for any height
+    /// (`<div style="height:5000000px">`, a huge `\\rule`), and the value
+    /// becomes a SwiftUI frame and a WebView that tall; 100,000 pt is
+    /// about a hundred screens.
+    static let maxHeight: CGFloat = 100_000
+
     /// The height to apply, or `nil` to ignore `report`.
     mutating func filter(_ report: HeightReport, current: CGFloat, floor: CGFloat) -> CGFloat? {
-        guard isOpen, report.generation >= lastGeneration else { return nil }
+        guard isOpen, report.generation >= lastGeneration, report.height.isFinite else { return nil }
+        let report = HeightReport(height: min(max(report.height, 0), Self.maxHeight),
+                                  generation: report.generation, settled: report.settled)
         lastGeneration = report.generation
         if report.settled {
             isConfirmed = true

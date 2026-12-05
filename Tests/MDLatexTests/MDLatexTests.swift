@@ -12,7 +12,7 @@ final class MDLatexTests: XCTestCase {
         """
         
         // Step 1: Extract LaTeX segments
-        let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: markdownWithLatexTable)
+        let (strippedMarkdown, latexSegments, token) = MarkdownLatexParser.extractLatexSegments(from: markdownWithLatexTable)
         
         // Verify LaTeX was extracted
         XCTAssertEqual(latexSegments.count, 4)
@@ -22,18 +22,18 @@ final class MDLatexTests: XCTestCase {
         XCTAssertEqual(latexSegments[3], "\\( y^3 \\)")
         
         // Verify placeholders were inserted
-        XCTAssertTrue(strippedMarkdown.contains("<<<LATEX_0>>>"))
-        XCTAssertTrue(strippedMarkdown.contains("<<<LATEX_1>>>"))
-        XCTAssertTrue(strippedMarkdown.contains("<<<LATEX_2>>>"))
-        XCTAssertTrue(strippedMarkdown.contains("<<<LATEX_3>>>"))
+        XCTAssertTrue(strippedMarkdown.contains(MarkdownLatexParser.placeholder(0, token: token)))
+        XCTAssertTrue(strippedMarkdown.contains(MarkdownLatexParser.placeholder(1, token: token)))
+        XCTAssertTrue(strippedMarkdown.contains(MarkdownLatexParser.placeholder(2, token: token)))
+        XCTAssertTrue(strippedMarkdown.contains(MarkdownLatexParser.placeholder(3, token: token)))
         
         // Step 2: Simulate HTML processing that would escape the placeholders
         let htmlWithEscapedPlaceholders = strippedMarkdown
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         
-        // Step 3: Restore LaTeX segments (this should work with escaped placeholders)
-        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments)
+        // Step 3: Restore LaTeX segments (placeholders survive HTML escaping)
+        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments, token: token)
         
         // Verify all LaTeX expressions were restored
         XCTAssertTrue(finalResult.contains("\\( 2x \\)"))
@@ -42,7 +42,7 @@ final class MDLatexTests: XCTestCase {
         XCTAssertTrue(finalResult.contains("\\( y^3 \\)"))
         
         // Verify no placeholders remain
-        XCTAssertFalse(finalResult.contains("LATEX_"))
+        XCTAssertFalse(finalResult.contains(token))
     }
     
     func testComplexLatexInTables() throws {
@@ -53,7 +53,7 @@ final class MDLatexTests: XCTestCase {
         | \\( 2x\\)  | \\( 4x^{2}\\)  | \\( - 10xy\\)  |
         """
         
-        let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: complexTable)
+        let (strippedMarkdown, latexSegments, token) = MarkdownLatexParser.extractLatexSegments(from: complexTable)
         
         // Verify complex LaTeX was extracted
         XCTAssertTrue(latexSegments.count >= 6)
@@ -65,13 +65,13 @@ final class MDLatexTests: XCTestCase {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         
-        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments)
+        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments, token: token)
         
         // Verify complex LaTeX was restored
         XCTAssertTrue(finalResult.contains("\\frac"))
         XCTAssertTrue(finalResult.contains("\\text{First"))
         XCTAssertTrue(finalResult.contains("4x^{2}"))
-        XCTAssertFalse(finalResult.contains("LATEX_"))
+        XCTAssertFalse(finalResult.contains(token))
     }
     
     func testMarkdownAndLatexInTables() throws {
@@ -84,7 +84,7 @@ final class MDLatexTests: XCTestCase {
         """
         
         // Step 1: Extract LaTeX segments
-        let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: combinedTable)
+        let (strippedMarkdown, latexSegments, token) = MarkdownLatexParser.extractLatexSegments(from: combinedTable)
         
         // Verify LaTeX extraction
         XCTAssertTrue(latexSegments.count >= 6)
@@ -101,13 +101,13 @@ final class MDLatexTests: XCTestCase {
             .replacingOccurrences(of: ">", with: "&gt;")
         
         // Step 2: Restore LaTeX segments
-        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments)
+        let finalResult = MarkdownLatexParser.restoreLatexSegments(into: htmlWithEscapedPlaceholders, latexSegments: latexSegments, token: token)
         
         // Verify both markdown structure and LaTeX were preserved
         XCTAssertTrue(finalResult.contains("Mass of the planet")) // Markdown text preserved
         XCTAssertTrue(finalResult.contains("\\( 2M\\)")) // Basic LaTeX restored
         XCTAssertTrue(finalResult.contains("\\frac{GM}{2R^2}")) // Complex LaTeX restored
-        XCTAssertFalse(finalResult.contains("LATEX_")) // No placeholders remain
+        XCTAssertFalse(finalResult.contains(token)) // No placeholders remain
     }
     
     // MARK: - DOM-XSS hardening (CSP + sanitizer wiring)

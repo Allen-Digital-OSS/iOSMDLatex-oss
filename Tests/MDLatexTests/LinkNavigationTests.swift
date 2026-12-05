@@ -8,13 +8,30 @@ final class LinkNavigationTests: XCTestCase {
 
     private let theme = ThemeConfiguration()
 
-    func testOnlyTheRenderersOwnLoadsAreAllowed() {
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .other), .allow)
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .reload), .allow)
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .linkActivated), .cancel)
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .formSubmitted), .cancel)
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .formResubmitted), .cancel)
-        XCTAssertEqual(RendererWebView.Coordinator.policy(for: .backForward), .cancel)
+    private typealias Coordinator = RendererWebView.Coordinator
+
+    func testOnlyTheRenderersOwnLoadsAreAllowed() throws {
+        let skeleton = try XCTUnwrap(MarkdownLatexView.resourceBaseURL)
+        let blank = URL(string: "about:blank")
+        XCTAssertEqual(Coordinator.policy(for: .other, url: skeleton, isMainFrame: true), .allow)
+        XCTAssertEqual(Coordinator.policy(for: .reload, url: skeleton, isMainFrame: true), .allow)
+        XCTAssertEqual(Coordinator.policy(for: .other, url: blank, isMainFrame: true), .allow, "the pool's cleanup load")
+    }
+
+    func testEveryOtherNavigationIsCancelled() throws {
+        let skeleton = try XCTUnwrap(MarkdownLatexView.resourceBaseURL)
+        let remote = URL(string: "https://example.com/elsewhere")
+        for type in [WKNavigationType.linkActivated, .formSubmitted, .formResubmitted, .backForward] {
+            XCTAssertEqual(Coordinator.policy(for: type, url: skeleton, isMainFrame: true), .cancel, "\(type.rawValue)")
+        }
+        // `.other` is also what a meta refresh or a script-set location is.
+        XCTAssertEqual(Coordinator.policy(for: .other, url: remote, isMainFrame: true), .cancel)
+        XCTAssertEqual(Coordinator.policy(for: .other, url: URL(string: "about:blank#navigated"), isMainFrame: true), .cancel)
+        XCTAssertEqual(Coordinator.policy(for: .other, url: URL(fileURLWithPath: "/etc/hosts"), isMainFrame: true), .cancel)
+        XCTAssertEqual(Coordinator.policy(for: .other, url: skeleton.appendingPathComponent("KatexAssets"), isMainFrame: true), .cancel)
+        XCTAssertEqual(Coordinator.policy(for: .other, url: nil, isMainFrame: true), .cancel)
+        // Sub-frames and new windows never load.
+        XCTAssertEqual(Coordinator.policy(for: .other, url: skeleton, isMainFrame: false), .cancel)
     }
 
     func testTappingALinkKeepsTheReplyOnItsPage() {
@@ -36,8 +53,8 @@ final class LinkNavigationTests: XCTestCase {
         let pageURL = webView.url
 
         _ = callAsync("""
-        renderAllContent('<p><a id="link" href="https://example.com/elsewhere">a link</a></p>');
-        document.getElementById('link').click();
+        renderAllContent('<p><a href="https://example.com/elsewhere">a link</a></p>');
+        document.querySelector('#content a').click();
         """, in: webView)
         pause(1.0)
 

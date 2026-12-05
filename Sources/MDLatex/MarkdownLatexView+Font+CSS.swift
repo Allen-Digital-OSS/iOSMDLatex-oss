@@ -138,6 +138,18 @@ extension MarkdownLatexView {
         )
     }
 
+    /// `text` made safe inside a single-quoted CSS string: backslash first,
+    /// then the quote, and control characters (which would end the string
+    /// or the declaration) dropped. `fontFamily` is developer-supplied, but
+    /// a stray `\` or newline must not break out of `font-family: '…'`.
+    static func cssStringContent(_ text: String) -> String {
+        let scalars = text.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+        return String(String.UnicodeScalarView(scalars))
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "<", with: "\\3C ")
+    }
+
     /// Generates CSS <style> for body color, background, font-size, etc.
     static func generateStyles(theme: ThemeConfiguration, fontFace: String) -> String {
         let fontColor = theme.fontColor.toHexString()
@@ -145,7 +157,7 @@ extension MarkdownLatexView {
             ? "transparent"
             : theme.backgroundColor.toHexString()
         let fontSize = theme.fontSize
-        let fontFamily = theme.fontFamily.replacingOccurrences(of: "'", with: "\\'")
+        let fontFamily = cssStringContent(theme.fontFamily)
 
         // Style-agnostic on purpose: a skin derives everything it needs
         // (grid metrics etc.) from these body values in its own script.

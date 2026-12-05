@@ -33,7 +33,7 @@
               Remote fonts are refused.
             • img-src adds mdl-resource: for skin images.
         -->
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__CSP_NONCE__'; style-src 'unsafe-inline' file:; font-src file: data: mdl-resource:; img-src https: data: blob: mdl-resource:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__CSP_NONCE__'; style-src 'unsafe-inline' file:; font-src file: data: mdl-resource:; img-src __IMG_SRC_REMOTE__data: blob: mdl-resource:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
         <meta
         name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
@@ -360,42 +360,106 @@
         // round-trips untouched and `renderMathInElement` still renders
         // it afterwards. The CSP `<meta>` is the engine-level backstop;
         // this keeps the DOM clean regardless of CSP support.
+        // Every KaTeX pass uses these. `trust: false` (KaTeX's default,
+        // spelled out) keeps \href, \url, \includegraphics and \html*
+        // inert; `maxSize` caps user-specified dimensions (\rule, \kern,
+        // \raisebox) at 100em so one formula can't make a reply a million
+        // pixels tall; `maxExpand` bounds macro expansion.
+        var KATEX_OPTIONS = {
+            delimiters: [
+                { left: "\\(", right: "\\)", display: false },
+                { left: "\\[", right: "\\]", display: true }
+            ],
+            throwOnError: false,
+            trust: false,
+            maxSize: 100,
+            maxExpand: 1000
+        };
+
+        // Elements reply HTML never needs: scripting and embedding, document
+        // metadata (<meta http-equiv=refresh>, <base>), form controls that
+        // could fake an input or a button, and SVG animation (<set>/<animate>
+        // can write an href after sanitizing).
         var SANITIZE_FORBIDDEN_TAGS = {
             SCRIPT: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, BASE: 1, LINK: 1,
             META: 1, FORM: 1, FRAME: 1, FRAMESET: 1, APPLET: 1, STYLE: 1,
-            NOSCRIPT: 1, TEMPLATE: 1, TITLE: 1
+            NOSCRIPT: 1, TEMPLATE: 1, TITLE: 1,
+            INPUT: 1, BUTTON: 1, TEXTAREA: 1, SELECT: 1, OPTION: 1, DIALOG: 1,
+            SET: 1, ANIMATE: 1, ANIMATEMOTION: 1, ANIMATETRANSFORM: 1, FOREIGNOBJECT: 1
         };
         var SANITIZE_URL_ATTRS = {
             href: 1, src: 1, 'xlink:href': 1, action: 1, formaction: 1,
             background: 1, poster: 1, data: 1, srcset: 1, 'xml:base': 1
         };
+        // The DOMParser document holds the untrusted markup, and named
+        // elements in it shadow that document's own properties
+        // (`<img name="createTreeWalker">`, `<img name="body">`), as do a
+        // form's named controls on the form. So the scrub never reads a
+        // property of a parsed node by name: it calls the prototypes' own
+        // getters and methods, taken here before any content exists.
+        function protoGetter(proto, name) {
+            for (; proto; proto = Object.getPrototypeOf(proto)) {
+                var d = Object.getOwnPropertyDescriptor(proto, name);
+                if (d && d.get) return d.get;
+            }
+            return null;
+        }
+        var SAFE_DOM = {
+            body: protoGetter(Document.prototype, 'body'),
+            createTreeWalker: Document.prototype.createTreeWalker,
+            tagName: protoGetter(Element.prototype, 'tagName'),
+            attributes: protoGetter(Element.prototype, 'attributes'),
+            removeAttribute: Element.prototype.removeAttribute,
+            setAttribute: Element.prototype.setAttribute,
+            innerHTML: protoGetter(HTMLElement.prototype, 'innerHTML'), // body's own chain
+            parentNode: protoGetter(Node.prototype, 'parentNode'),
+            removeChild: Node.prototype.removeChild
+        };
         function sanitizeHTML(dirty) {
             if (!dirty) return '';
+            try {
+                return scrubHTML(String(dirty));
+            } catch (e) {
+                // Never feed an unscrubbed string to a live sink.
+                console.error('sanitizeHTML failed:', e);
+                return '';
+            }
+        }
+        function scrubHTML(dirty) {
+            var D = SAFE_DOM;
             var doc;
             try {
-                doc = new DOMParser().parseFromString(String(dirty), 'text/html');
+                doc = new DOMParser().parseFromString(dirty, 'text/html');
             } catch (e) {
                 // Parsing failed — never feed the raw string to a live sink.
                 console.error('sanitizeHTML parse failed:', e);
                 return '';
             }
-            var root = doc && doc.body;
+            var root = doc && D.body.call(doc);
             if (!root) return '';
-            var walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+            var walker = D.createTreeWalker.call(doc, root, NodeFilter.SHOW_ELEMENT, null);
             var drop = [];
             var el = walker.nextNode();
             while (el) {
-                var tag = (el.tagName || '').toUpperCase();
+                var tag = String(D.tagName.call(el) || '').toUpperCase();
+                var live = D.attributes.call(el);
                 if (SANITIZE_FORBIDDEN_TAGS[tag]) {
                     drop.push(el);
-                } else if (el.attributes && el.attributes.length) {
+                } else if (live && live.length) {
                     // Snapshot first — removeAttribute mutates the live map.
-                    var attrs = Array.prototype.slice.call(el.attributes);
+                    var attrs = Array.prototype.slice.call(live);
                     for (var i = 0; i < attrs.length; i++) {
                         var name = (attrs[i].name || '').toLowerCase();
                         var val = attrs[i].value || '';
                         if (name.indexOf('on') === 0) {           // event handlers
-                            el.removeAttribute(attrs[i].name);
+                            D.removeAttribute.call(el, attrs[i].name);
+                            continue;
+                        }
+                        if (name === 'id' || name === 'name' || name === 'form') {
+                            // DOM clobbering: <img name="getElementById"> replaces
+                            // document.getElementById, and an id="stream-tail" in a
+                            // reply would shadow the page's own element.
+                            D.removeAttribute.call(el, attrs[i].name);
                             continue;
                         }
                         if (SANITIZE_URL_ATTRS[name]) {
@@ -405,13 +469,17 @@
                             if (probe.indexOf('javascript:') === 0 ||
                                 probe.indexOf('vbscript:') === 0 ||
                                 probe.indexOf('data:text/html') === 0) {
-                                el.removeAttribute(attrs[i].name);
+                                D.removeAttribute.call(el, attrs[i].name);
                                 continue;
                             }
                         }
                         if (name === 'style' &&
-                            /javascript:|vbscript:|expression\s*\(/i.test(val)) {
-                            el.removeAttribute(attrs[i].name);
+                            (/javascript:|vbscript:|expression\s*\(|behavior\s*:/i.test(val) ||
+                             /position\s*:\s*(fixed|sticky)/i.test(val))) {
+                            // `position: fixed` could lay reply HTML over the
+                            // host's own UI in the bubble.
+                            D.removeAttribute.call(el, attrs[i].name);
+                            continue;
                         }
                         if (name === 'class') {
                             // Only the host styles a reply (KaTeX adds its own
@@ -421,16 +489,17 @@
                             var kept = val.split(/\s+/).filter(function (c) {
                                 return c.indexOf('language-') === 0;
                             }).join(' ');
-                            if (kept) el.setAttribute('class', kept); else el.removeAttribute('class');
+                            if (kept) D.setAttribute.call(el, 'class', kept); else D.removeAttribute.call(el, 'class');
                         }
                     }
                 }
                 el = walker.nextNode();
             }
             for (var j = 0; j < drop.length; j++) {
-                if (drop[j].parentNode) drop[j].parentNode.removeChild(drop[j]);
+                var parent = D.parentNode.call(drop[j]);
+                if (parent) D.removeChild.call(parent, drop[j]);
             }
-            return root.innerHTML;
+            return D.innerHTML.call(root);
         }
 
         // A render that replaces or extends #content ends any word reveal
@@ -487,13 +556,7 @@
         function renderMathContent() {
             const content = document.getElementById("content");
             if (content) {
-                renderMathInElement(content, {
-                    delimiters: [
-                        { left: "\\(", right: "\\)", display: false },
-                        { left: "\\[", right: "\\]", display: true }
-                    ],
-                    throwOnError: false
-                });
+                renderMathInElement(content, KATEX_OPTIONS);
             }
         }
 
@@ -555,13 +618,7 @@
             div.innerHTML = sanitizeHTML(parsedHTML);
             content.appendChild(div);
             tail.innerHTML = '';
-            renderMathInElement(div, {
-                delimiters: [
-                    { left: "\\(", right: "\\)", display: false },
-                    { left: "\\[", right: "\\]", display: true }
-                ],
-                throwOnError: false
-            });
+            renderMathInElement(div, KATEX_OPTIONS);
             afterRender(div);
             setupImageLoadHandlers();
             scheduleSettledHeight(gen);
@@ -951,6 +1008,9 @@
                 img.addEventListener('click', function(event) {
                     event.preventDefault();
                     const imageUrl = img.src || img.getAttribute('src') || '';
+                    // Swift re-checks the scheme; this just avoids posting
+                    // tel:, file: or app-scheme URLs at all.
+                    if (!/^(https:|data:image\/)/i.test(imageUrl)) return;
                     if (window.webkit?.messageHandlers?.imageTapped) {
                         window.webkit.messageHandlers.imageTapped.postMessage(imageUrl);
                     }

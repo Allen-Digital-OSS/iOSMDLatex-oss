@@ -13,7 +13,6 @@
 //
 
 import SwiftUI
-import Down
 import WebKit
 
 // MARK: - Fence kinds
@@ -62,11 +61,8 @@ extension MarkdownLatexView {
             return
         }
 
-        let last = viewModel.lastRenderedContent
-
         // Monotonic-append fast path (the streaming case).
-        if newContent.hasPrefix(last) {
-            let delta = String(newContent.dropFirst(last.count))
+        if let delta = streamingDelta(from: viewModel.lastRenderedContent, to: newContent) {
             guard !delta.isEmpty else { return }
             appendStreamingDelta(delta)
             viewModel.lastRenderedContent = newContent
@@ -99,12 +95,33 @@ extension MarkdownLatexView {
         ) else { return }
 
         switch boundary {
-        case .blockClose, .fenceClose:
+        case .blockClose:
             // Promote the buffered text into #content as a parsed
-            // block. Clears the tail. Pending fence (if any) is now
-            // closed by definition.
+            // block. Clears the tail.
             viewModel.pendingFence = nil
             promoteStreamingBufferToStable()
+
+        case .fenceClose:
+            let closed = viewModel.pendingFence
+            viewModel.pendingFence = nil
+            guard closed != .code else {
+                // A finished code block is a block: commit it.
+                promoteStreamingBufferToStable()
+                return
+            }
+            // Closed math is inline content: committing here would end the
+            // paragraph after every formula. Carry on as for any buffer
+            // with no pending fence (it may also have opened another one,
+            // or ended its paragraph).
+            switch detectBoundary(buffer: viewModel.streamingBuffer, pending: nil) {
+            case .blockClose?:
+                promoteStreamingBufferToStable()
+            case .fenceOpen(let kind)?:
+                viewModel.pendingFence = kind
+                emitJS_setStreamPending(viewModel.streamingBuffer)
+            case .fenceClose?, nil:
+                break
+            }
 
         case .fenceOpen(let kind):
             // Switch the tail to monospace pending-rendering. Don't
@@ -141,7 +158,7 @@ extension MarkdownLatexView {
 
     /// Force-commit the residual `#stream-tail` on end-of-stream (the final
     /// block rarely ends in `\n\n`). Idempotent; completion fires once per VM.
-    func finalizeStreaming() {
+    func finalizeStreaming(_ content: String) {
         guard viewModel.isWebViewReady else {
             // Skeleton still loading — `bootstrapForCurrentMode` re-checks on ready.
             return
@@ -149,7 +166,7 @@ extension MarkdownLatexView {
 
         // Catch any delta the reactor hasn't applied (same-tick state change,
         // unordered `.onChange`); no-op when the delta is empty.
-        handleStreamingContentChange(markdownContent)
+        handleStreamingContentChange(content)
 
         // Promote the tail without a boundary — "complete" means any fence closed.
         if !viewModel.streamingBuffer.isEmpty {
@@ -159,7 +176,7 @@ extension MarkdownLatexView {
 
         if !viewModel.hasSignaledCompletion {
             viewModel.hasSignaledCompletion = true
-            deliverCompletion(markdownContent)
+            deliverCompletion(content, for: content)
         }
     }
 
@@ -226,20 +243,29 @@ extension MarkdownLatexView {
     /// implementation. Returns the HTML string ready for direct
     /// `innerHTML` injection.
     func convertMarkdownChunkToHTML(_ markdown: String) -> String {
-        let (stripped, latexSegs) = MarkdownLatexParser.extractLatexSegments(from: markdown)
-        // Shared GFM-table preprocessor — a streamed table commits in one
-        // boundary block, so the whole table is buffered by promote time.
-        let processed = preprocessTablesInMarkdown(stripped)
-        let down = Down(markdownString: processed)
-        let html: String
-        do {
-            html = try down.toHTML(MarkdownLatexParser.downOptions)
-        } catch {
-            MDLatexLog.error("Streaming Down failed at len=\(markdown.count): \(error)")
-            return ""
-        }
-        return MarkdownLatexParser.restoreLatexSegments(into: html, latexSegments: latexSegs)
+        // A streamed table commits in one boundary block, so the whole
+        // table is buffered by promote time.
+        convertMarkdownToHTML(markdown)
     }
+}
+
+// MARK: - Deltas (pure)
+
+/// The text `new` adds to `last`, or `nil` when `new` doesn't start with
+/// `last` (an edit, not an extension).
+///
+/// Compared as UTF-8, not as `Character`s: a token may end before a
+/// combining mark, a vowel sign or the second half of a flag or ZWJ
+/// emoji, and `String.hasPrefix` (grapheme-aware) then reports `false`
+/// for what is still an append — which used to force a full reset and
+/// re-render. Also O(delta) per token instead of O(text).
+func streamingDelta(from last: String, to new: String) -> String? {
+    let lastBytes = last.utf8
+    let newBytes = new.utf8
+    guard newBytes.count >= lastBytes.count, newBytes.starts(with: lastBytes) else { return nil }
+    let start = newBytes.index(newBytes.startIndex, offsetBy: lastBytes.count)
+    // `start` is on a scalar boundary: `last` is a whole string.
+    return String(new[start...])
 }
 
 // MARK: - Boundary detection (pure)
@@ -262,31 +288,21 @@ extension MarkdownLatexView {
 /// WKWebView. Pure of any side effects.
 func detectBoundary(buffer: String, pending: MDStreamFence?) -> MDStreamBoundary? {
     // Rule 1: pending fence — look for its closer.
+    // The same predicate that opened the fence decides whether it is still
+    // open: "a closer exists after the first opener" disagreed with it when
+    // one delta held a closed fence and a new open one (`\(a\) and \(b`),
+    // and the buffer was then committed with the second fence unclosed.
     if let pending = pending {
+        let stillOpen: Bool
         switch pending {
         case .code:
-            // Need a closing ``` after the opener. Cheap check: any
-            // ``` past the first opener.
-            if let openerRange = buffer.range(of: "```"),
-               buffer[openerRange.upperBound...].contains("```") {
-                return .fenceClose
-            }
-            return nil
+            stillOpen = hasUnclosedCodeFence(buffer)
         case .latexInline:
-            // \( ... \)
-            if let openerRange = buffer.range(of: #"\("#),
-               buffer[openerRange.upperBound...].contains(#"\)"#) {
-                return .fenceClose
-            }
-            return nil
+            stillOpen = hasUnclosedLatex(buffer, opener: #"\("#, closer: #"\)"#)
         case .latexBlock:
-            // \[ ... \]
-            if let openerRange = buffer.range(of: #"\["#),
-               buffer[openerRange.upperBound...].contains(#"\]"#) {
-                return .fenceClose
-            }
-            return nil
+            stillOpen = hasUnclosedLatex(buffer, opener: #"\["#, closer: #"\]"#)
         }
+        return stillOpen ? nil : .fenceClose
     }
 
     // Rule 2: fence open without close — switch tail to pending.

@@ -39,8 +39,11 @@ extension Color {
         // truncated: `Int(0.5 * 255)` would yield 127 (#7F) for a channel
         // that should read 128 (#80), and every non-exact channel would
         // skew one step dark.
+        // Clamped: extended-sRGB colours (Display P3 assets, `Color(.displayP3, …)`)
+        // report components outside 0…1, and `%02X` of 300 or -4 is not CSS.
         func channel(_ value: CGFloat) -> Int {
-            Int((value * 255).rounded())
+            guard value.isFinite else { return 0 }
+            return Int((min(max(value, 0), 1) * 255).rounded())
         }
 
         if includeAlpha {

@@ -18,33 +18,18 @@ protocol WebViewOwner: AnyObject {
     func adoptWebView(_ webView: WKWebView)
 }
 
-/// A singleton class that manages a pool of reusable `WKWebView` instances.
+/// The pool of idle `WKWebView`s MDLatex renders into.
 ///
-/// `WebViewPool` is designed to optimize the creation and reuse of `WKWebView` objects,
-/// reducing memory overhead and initialization costs by maintaining a pool of pre-configured WebViews.
+/// Apps use it for one thing: `WebViewPool.shared.prewarm(count:)`, to
+/// create the first WebViews before a screen full of replies appears.
+/// Everything else is managed by `MDLatex.render(...)` and
+/// `MDLatex.releaseCachedRenderers()`.
 ///
-/// ## Features
-/// - Thread-safe access to the WebView pool using a concurrent queue with barrier writes.
-/// - Holds at most 3 idle WebViews (2 on devices with ≤4 GiB RAM); each is a
-///   WebContent process kept alive.
-/// - Cleans up `WKWebView` instances before returning them to the pool.
-/// - Drains itself on a system memory warning.
-/// - Optional pre-warming: callers can request the pool fill ahead of
-///   first use so the initial chat open doesn't pay the WKWebView
-///   allocation + KaTeX skeleton-load tax on the visible cells.
-///
-/// ## Process budget
-/// Live WebViews are the idle ones here plus the ones view models hold
-/// (`MarkdownLatexViewModelStore`, capacity 12, or 4 on ≤4 GiB devices,
-/// exceeded only by rows on screen). On a 4 GiB device that is at most
-/// 2 + 4 plus the visible rows beyond 4.
-///
-/// ## Threading
-/// `prewarm(count:)` is callable from any thread. Checkout/checkin
-/// (`getWebView()` / `returnWebView(_:)`) and ownership calls are
-/// **main-thread only** — they allocate and mutate `WKWebView`s, which UIKit
-/// requires on main. Callers that may be off-main (e.g. a `deinit` running
-/// on a background thread) must hop to main themselves.
+/// It holds at most 3 idle WebViews (2 on devices with ≤4 GiB of RAM), each
+/// a live WebContent process, cleans a WebView before reusing it, and drops
+/// its idle WebViews on a system memory warning. Together with the
+/// renderer cache (12 entries, 4 on ≤4 GiB devices, plus any rows on screen
+/// beyond that) this bounds the WebContent processes MDLatex keeps alive.
 public final class WebViewPool {
 
     /// The shared singleton instance of `WebViewPool`.
@@ -70,7 +55,7 @@ public final class WebViewPool {
     let maxPoolSize: Int
 
     /// Tracks whether `prewarm(count:)` has already filled the pool.
-    /// Multiple chat-bot entry points may call `prewarm` without
+    /// Multiple entry points may call `prewarm` without
     /// coordination — this guard makes it idempotent for the same
     /// process lifetime.
     private var didPrewarm: Bool = false
@@ -121,11 +106,10 @@ public final class WebViewPool {
     /// Pre-allocates `count` WKWebViews on the main thread so the pool
     /// is warm before the first cell tries to render.
     ///
-    /// Use case: call this from the chat-bot screen's entry surface
-    /// (e.g., the navigation transition into a chat or the chat-list tap
-    /// handler) so by the time `MarkdownLatexView.ViewModel.init()`
-    /// pulls from the pool, the WKWebViews already exist. The chat-bot
-    /// open path then skips the cold `WKWebView(frame:configuration:)`
+    /// Use case: call this from the screen that leads into the
+    /// Markdown surface (e.g. the navigation transition into a chat or a
+    /// list's tap handler) so by the time the first `MDLatex.render` row
+    /// mounts, the WKWebViews already exist. Opening the screen then skips the cold `WKWebView(frame:configuration:)`
     /// allocations on the visible cells, which are the dominant
     /// first-paint cost.
     ///
@@ -161,11 +145,9 @@ public final class WebViewPool {
         guard remaining > 0 else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            let webView = Self.makeWebView()
-            self.lockQueue.async(flags: .barrier) {
-                if self.pool.count < self.maxPoolSize {
-                    self.pool.append(webView)
-                }
+            // Banked synchronously, so a WebView the full pool refuses is
+            // released here, on main, not inside a background barrier block.
+            if self.bank(Self.makeWebView()) {
                 self.prewarmNext(remaining: remaining - 1)
             }
         }
@@ -299,11 +281,21 @@ public final class WebViewPool {
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.removeFromSuperview()
 
-        // Return the cleaned-up WebView to the pool on a barrier queue
-        lockQueue.async(flags: .barrier) {
-            if self.pool.count < self.maxPoolSize {
-                self.pool.append(webView)
-            }
+        if !bank(webView) {
+            MDLatexLog.debug("WebViewPool full; releasing a WebView")
+        }
+    }
+
+    /// Adds `webView` to the pool unless it is full. Synchronous, and called
+    /// on main: a refused WebView (a `UIView`) must be deallocated on the
+    /// main thread, which an async barrier block holding the last reference
+    /// on the queue's thread would not guarantee.
+    private func bank(_ webView: WKWebView) -> Bool {
+        assertMainQueue()
+        return lockQueue.sync(flags: .barrier) {
+            guard pool.count < maxPoolSize else { return false }
+            pool.append(webView)
+            return true
         }
     }
 
@@ -322,6 +314,10 @@ public final class WebViewPool {
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = WKUserContentController()
         configuration.setURLSchemeHandler(ResourceSchemeHandler.shared, forURLScheme: ResourceRegistry.scheme)
-        return WKWebView(frame: .zero, configuration: configuration)
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        // A long press on a link must not open a preview of (or an "Open"
+        // action for) a URL from untrusted content.
+        webView.allowsLinkPreview = false
+        return webView
     }
 }

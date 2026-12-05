@@ -53,7 +53,7 @@ final class WideContentTests: XCTestCase {
     private let probe = #"""
     renderAllContent(String.raw`<p>Lead.</p>
     <p>\[ \int_0^{\pi} \left( \sin^2 x + \cos^2 x + \frac{\tan x}{1 + \tan^2 x} + e^{-x^2} \right) dx \approx \pi + 0.886 \]</p>
-    <table><thead><tr><th>Case</th><th id="word">Discriminant</th><th>Roots</th></tr></thead>
+    <table><thead><tr><th>Case</th><th data-t="word">Discriminant</th><th>Roots</th></tr></thead>
     <tbody><tr><td>\(D > 0\)</td><td>positive</td><td>two real, distinct</td></tr></tbody></table>`);
     // The inline-block `.katex` inside `.katex-display` is the scroller.
     const d = document.querySelector('.katex-display > .katex');
@@ -63,7 +63,7 @@ final class WideContentTests: XCTestCase {
     const aligned = Array.from(headCells).every((c, i) =>
       Math.abs(c.getBoundingClientRect().left - bodyCells[i].getBoundingClientRect().left) < 1);
     const range = document.createRange();
-    range.selectNodeContents(document.getElementById('word'));
+    range.selectNodeContents(document.querySelector("[data-t=word]"));
     const lines = new Set(Array.from(range.getClientRects()).map(r => Math.round(r.top))).size;
     return { scrolled: d.scrollLeft, headerLines: lines, columnsAligned: aligned };
     """#

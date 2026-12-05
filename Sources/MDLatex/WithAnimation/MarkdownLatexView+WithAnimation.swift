@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import Down
 import WebKit
 
 // MARK: - Animated (Chunk) Rendering
@@ -18,27 +17,34 @@ extension MarkdownLatexView {
     
     /// Initialize chunk-based flow
     func initializeForAnimation(
+        chunks: [String],
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
     ) {
         startChunkRendering(
+            chunks: chunks,
             chunkCompletion: chunkCompletion,
             completion: completion
         )
     }
     
-    /// Start chunk-based rendering from the first chunk
+    /// Start chunk-based rendering from the first chunk. `chunks` is passed
+    /// in rather than read back from `markdownChunks`, which may not show a
+    /// write made earlier in the same update.
     func startChunkRendering(
+        chunks: [String],
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
     ) {
-        guard !markdownChunks.isEmpty else {
+        guard !chunks.isEmpty else {
             completion()
             return
         }
         currentChunkIndex = 0
         processChunk(
-            at: currentChunkIndex,
+            at: 0,
+            run: viewModel.chunkRunID,
+            chunks: chunks,
             chunkCompletion: chunkCompletion,
             completion: completion
         )
@@ -53,17 +59,24 @@ extension MarkdownLatexView {
     /// Process a single chunk, inject it, then schedule the next
     private func processChunk(
         at index: Int,
+        run: Int,
+        chunks: [String],
         attempt: Int = 1,
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
     ) {
-        guard index < markdownChunks.count else {
+        // A newer run (changed content) or a replaced DOM supersedes this one.
+        guard run == viewModel.chunkRunID else {
+            MDLatexLog.debug("Chunk run \(run) superseded")
+            return
+        }
+        guard index < chunks.count else {
             MDLatexLog.debug("All chunks rendered")
             completion()
             return
         }
 
-        let chunk = markdownChunks[index]
+        let chunk = chunks[index]
         MDLatexLog.debug("Rendering chunk \(index) len=\(chunk.count) attempt=\(attempt)")
 
         // Convert chunk to final HTML, then inject
@@ -73,6 +86,8 @@ extension MarkdownLatexView {
                     chunkCompletion(chunk, index)
                     self.scheduleChunk(
                         at: index + 1,
+                        run: run,
+                        chunks: chunks,
                         chunkCompletion: chunkCompletion,
                         completion: completion
                     )
@@ -80,6 +95,8 @@ extension MarkdownLatexView {
                     MDLatexLog.debug("Retrying chunk \(index) attempt=\(attempt + 1)")
                     self.scheduleChunk(
                         at: index,
+                        run: run,
+                        chunks: chunks,
                         attempt: attempt + 1,
                         chunkCompletion: chunkCompletion,
                         completion: completion
@@ -89,6 +106,8 @@ extension MarkdownLatexView {
                     MDLatexLog.error("Chunk \(index) failed after \(Self.maxChunkAttempts) attempts; skipping")
                     self.scheduleChunk(
                         at: index + 1,
+                        run: run,
+                        chunks: chunks,
                         chunkCompletion: chunkCompletion,
                         completion: completion
                     )
@@ -101,6 +120,8 @@ extension MarkdownLatexView {
     /// both paths share this one scheduler).
     private func scheduleChunk(
         at index: Int,
+        run: Int,
+        chunks: [String],
         attempt: Int = 1,
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
@@ -110,6 +131,8 @@ extension MarkdownLatexView {
         ) {
             self.processChunk(
                 at: index,
+                run: run,
+                chunks: chunks,
                 attempt: attempt,
                 chunkCompletion: chunkCompletion,
                 completion: completion
@@ -119,24 +142,12 @@ extension MarkdownLatexView {
     
     /// Convert a chunk -> final HTML, then append it to #content in the skeleton
     func appendChunkToWebView(_ webView: WKWebView, _ chunk: String, completion: @escaping (Bool) -> Void) {
-        // 1) Extract LaTeX from chunk
-        let (strippedMarkdown, latexSegments) = MarkdownLatexParser.extractLatexSegments(from: chunk)
-        // 2) Pre-process tables (convert markdown tables to HTML since basic cmark doesn't support them)
-        let processedMarkdown = preprocessTablesInMarkdown(strippedMarkdown)
-        // 3) Convert to HTML
-        let down = Down(markdownString: processedMarkdown)
-        let htmlChunk: String
-        do {
-            // Enable available Down options (basic cmark, no GFM tables yet)
-            htmlChunk = try down.toHTML(MarkdownLatexParser.downOptions)
-        } catch {
-            MDLatexLog.error("Chunk markdown render failed: \(error)")
+        // 1) Markdown + LaTeX -> HTML (the shared pipeline)
+        guard let restoredHTML = convertMarkdownToHTMLIfPossible(chunk) else {
             completion(false)
             return
         }
-        // 4) Re-inject LaTeX
-        let restoredHTML = MarkdownLatexParser.restoreLatexSegments(into: htmlChunk, latexSegments: latexSegments)
-        // 4) Escape for JavaScript
+        // 2) Escape for JavaScript
         let escapedHTML = escapeForJavaScript(restoredHTML)
         
         // 5) Append chunk in #content and re-render
@@ -151,19 +162,12 @@ extension MarkdownLatexView {
                 // chunk HTML is built from chat/LLM markdown via Down's
                 // raw-HTML passthrough, so strip handlers/dangerous tags
                 // before it touches the live DOM. `sanitizeHTML` is defined
-                // in the KaTeX skeleton; falls back to raw only if absent.
-                div.innerHTML = (typeof sanitizeHTML === 'function')
-                    ? sanitizeHTML(`\(escapedHTML)`)
-                    : `\(escapedHTML)`;
+                // in the KaTeX skeleton; without it nothing is injected.
+                if (typeof sanitizeHTML !== 'function') throw new Error('sanitizeHTML missing');
+                div.innerHTML = sanitizeHTML(`\(escapedHTML)`);
                 content.appendChild(div);
                 
-                renderMathInElement(div, {
-                    delimiters: [
-                        { left: "\\\\(", right: "\\\\)", display: false },
-                        { left: "\\\\[", right: "\\\\]", display: true }
-                    ],
-                    throwOnError: false
-                });
+                renderMathInElement(div, KATEX_OPTIONS);
                 // Same post-render hooks as every other content sink:
                 // skin grid snapping + image load/tap handlers.
                 if (typeof afterRender === 'function') afterRender(div);

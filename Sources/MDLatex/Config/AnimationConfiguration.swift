@@ -7,34 +7,29 @@
 
 import SwiftUI
 
-/// Selects how the renderer animates incremental content arrivals.
-///
-/// - `.chunk` (legacy): the full markdown is split on `\n\n` and each
-///   block is rendered into `#content` after a fixed delay. Block-level
-///   appearance — paragraphs pop in one at a time. Backward-compatible
-///   default.
-/// - `.token`: each prop-change delivers a delta string; the
-///   delta is appended into a separate `#stream-tail` element as
-///   plaintext (fast visual typing). When a syntactic boundary is
-///   reached (paragraph close, fenced-code close, LaTeX closure), the
-///   tail's buffer is promoted to a fully-parsed markdown block in
-///   `#content` and the tail is cleared. Pending unclosed fences /
-///   LaTeX render as monospace until closure.
-/// - `.words` (typewriter): the *complete* markdown is
-///   rendered to HTML once and injected invisibly, KaTeX runs once over
-///   the whole thing (so `\(…\)` / `\[…\]` are never fragmented), then
-///   each non-math word is faded in sequentially via a CSS
-///   `animation-delay` ladder. LaTeX/code/tables always render correctly
-///   because parsing happens once on the full text. `msPerWord` controls
-///   the per-word cadence (template function `renderWithWordReveal`).
-public enum AnimationMode: Sendable {
+/// How content appears when animation is on.
+public enum AnimationMode: Sendable, Hashable {
+    /// The complete markdown is split on blank lines and the blocks are
+    /// added one at a time, `chunkRenderingDuration` seconds apart. The
+    /// default mode; it honours `isEnabled`.
     case chunk
+
+    /// Streaming: pass the growing text on every update. New text shows
+    /// at once as plain text and becomes parsed Markdown at each paragraph,
+    /// code-fence or math boundary; unfinished fences and math show as
+    /// monospace until they close. Set `isStreamComplete` on the last
+    /// update. Always active, even when `isEnabled` is `false`.
     case token
+
+    /// Typewriter: the complete markdown is parsed and its math rendered
+    /// once, then the words fade in one by one, `msPerWord` apart. Math,
+    /// code and tables are never split. Honours `isEnabled`.
     case words
 }
 
-/// A configuration structure for handling animation settings.
-public struct AnimationConfiguration {
+/// Animation settings for `MDLatex.render(...)`. The default,
+/// `AnimationConfiguration()`, renders the content in one pass.
+public struct AnimationConfiguration: Hashable, Sendable {
     /// Determines if animations are enabled.
     public let isEnabled: Bool
 
@@ -52,9 +47,8 @@ public struct AnimationConfiguration {
     /// Ignored by `.chunk` / `.token`. Default 40 ms (≈ 25 words/s).
     public let msPerWord: Int
 
-    /// Streaming opt-in: `.token` is always active (an explicit caller
-    /// opt-in the default `isEnabled = false` shouldn't silently disable).
-    /// `.words` / `.chunk` still honor the caller's `isEnabled`.
+    /// Whether the content is animated: `isEnabled`, or always for
+    /// `.token` (choosing streaming is itself the opt-in).
     public var effectiveIsEnabled: Bool {
         isEnabled || mode == .token
     }

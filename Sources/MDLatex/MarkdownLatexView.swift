@@ -93,6 +93,16 @@ struct MarkdownLatexView: View {
         /// reveal owes its own completion.
         var completedContent: String?
 
+        /// Markdown the `.chunk` animation has started painting into
+        /// `webViewRef`'s DOM. A remount with the same content leaves the
+        /// run alone instead of appending every block again; `nil` once the
+        /// DOM is replaced.
+        var chunkedContent: String?
+
+        /// Identifies the current `.chunk` run; a newer run (changed
+        /// content) makes the older one stop at its next block.
+        var chunkRunID = 0
+
         /// The pool `webViewRef` came from and goes back to.
         let pool: WebViewPool
 
@@ -160,7 +170,7 @@ struct MarkdownLatexView: View {
     ///   - width: rendering width.
     ///   - cellKey: opaque key identifying which logical cell this view
     ///     represents. Callers that render the same content across cell
-    ///     mounts (e.g., a chat ForEach where `BotTextCell` passes
+    ///     mounts (e.g., a chat `ForEach` whose row passes
     ///     `"\(message.id)"`) get the SAME `ViewModel` back from the
     ///     store, which means the same `WKWebView` with its KaTeX
     ///     skeleton already loaded and HTML cached on it. Must be unique
@@ -235,7 +245,7 @@ struct MarkdownLatexView: View {
                     onAnimationComplete: {
                         // `.words` reveal finished — same signal the other
                         // paths route through `onLoadingComplete`.
-                        deliverCompletion("")
+                        deliverCompletion("", for: viewModel.lastRenderedContent)
                     },
                     onSkeletonReset: {
                         // Process termination or theme-driven reload: the DOM
@@ -245,6 +255,8 @@ struct MarkdownLatexView: View {
                         viewModel.lastRenderedContent = ""
                         viewModel.streamingBuffer = ""
                         viewModel.pendingFence = nil
+                        viewModel.chunkedContent = nil
+                        viewModel.chunkRunID += 1
                     }
                 ) {
                     // onWebViewReady callback: skeleton loaded -> render
@@ -253,34 +265,53 @@ struct MarkdownLatexView: View {
                     bootstrapForCurrentMode()
                 }
                 .frame(width: width, height: webContentHeight)
-                // Route content deltas to the active streaming/reveal engine
-                // (no-op for `.chunk` / disabled).
-                .onChange(of: markdownContent) { newContent in
-                    guard animationConfig.effectiveIsEnabled else { return }
+                // New markdown for the same row (an edited or regenerated
+                // message, or a growing text without `.token`): `.id(key)`
+                // keeps the view, so every mode must take the change here.
+                // SwiftUI runs the action of the previous body, so `self` is
+                // the old view here: the new text and view model come in
+                // through the value. A row handed another view model renders
+                // through that one's ready pass instead.
+                .onChange(of: ForViewModel(markdownContent, viewModel)) { change in
+                    guard change.viewModelID == ObjectIdentifier(viewModel) else { return }
+                    let newContent = change.value
+                    guard viewModel.isWebViewReady else { return } // the ready pass renders it
+                    guard animationConfig.effectiveIsEnabled else {
+                        renderAllContentAtOnceCached(newContent)
+                        return
+                    }
                     switch animationConfig.mode {
                     case .token:
                         handleStreamingContentChange(newContent)
                     case .words:
                         handleWordRevealContentChange(newContent)
                     case .chunk:
-                        break // legacy: View is re-created on text change
+                        startChunkAnimation(newContent)
                     }
                 }
                 // End-of-stream → flush the residual tail + fire completion (`.token`).
-                .onChange(of: isStreamingComplete) { complete in
-                    guard complete,
+                // Keyed on the content too, so the action gets the text the
+                // stream ended with even when the last token and the flag
+                // arrive in one update (see the note on the reactor above).
+                .onChange(of: ForViewModel(StreamState(content: markdownContent, isComplete: isStreamingComplete), viewModel)) { change in
+                    let state = change.value
+                    guard change.viewModelID == ObjectIdentifier(viewModel),
+                          state.isComplete,
                           animationConfig.effectiveIsEnabled,
                           animationConfig.mode == .token else { return }
-                    finalizeStreaming()
+                    finalizeStreaming(state.content)
                 }
-                // Theme changed while mounted (e.g. the backend's render_format
-                // flag arriving after first paint, a font-size or colour flip):
+                // Theme changed while mounted (e.g. the host switching the skin
+                // after first paint, a font-size or colour flip):
                 // `init` already re-assembled the skeleton for `MDLatex.render`
                 // callers; this covers a theme set by modifier.
                 // `WebView.updateUIView` sees the new signature and reloads the
                 // DOM, then the ready pass re-injects.
-                .onChange(of: themeConfig) { _ in
-                    loadKatexTemplateIfNeeded()
+                .onChange(of: ForViewModel(themeConfig, viewModel)) { change in
+                    // `themeConfig` is the old theme here; a new view model was
+                    // assembled for the new one in `init`.
+                    guard change.viewModelID == ObjectIdentifier(viewModel) else { return }
+                    loadKatexTemplateIfNeeded(theme: change.value)
                 }
                 // Persist measured height per cell, width and template
                 // (survives LRU eviction) so the next remount seeds its
@@ -312,36 +343,73 @@ struct MarkdownLatexView: View {
                 // Stream already finished before this mount → the reactor
                 // won't fire, so flush here.
                 if isStreamingComplete {
-                    finalizeStreaming()
+                    finalizeStreaming(markdownContent)
                 }
             case .words:
+                // A remount of a retained WebView whose DOM already shows (or
+                // is still revealing) this content: don't play it again.
+                guard viewModel.lastRenderedContent != markdownContent else { return }
                 // Word-by-word reveal; completion via WebView `onAnimationComplete`.
                 MDLatexLog.debug("word-reveal start msPerWord=\(animationConfig.msPerWord) len=\(markdownContent.count)")
                 startWordReveal(markdownContent)
             case .chunk:
-                // Animated chunk-based flow (legacy)
-                markdownChunks = splitMarkdownIntoChunks(markdownContent)
-                MDLatexLog.debug("chunk animation start chunks=\(markdownChunks.count)")
-                initializeForAnimation(
-                    chunkCompletion: { chunk, idx in
-                        onChunkRendered?(chunk, idx)
-                    },
-                    completion: {
-                        deliverCompletion("") // all chunks done
-                    }
-                )
+                startChunkAnimation(markdownContent)
             }
         } else {
             // Single-shot flow, possibly with caching
-            renderAllContentAtOnceCached()
+            renderAllContentAtOnceCached(markdownContent)
         }
     }
 
-    /// Delivers `onLoadingComplete` at most once per content on this
-    /// renderer. Every completion path goes through here.
-    func deliverCompletion(_ payload: String) {
-        guard viewModel.completedContent != markdownContent else { return }
-        viewModel.completedContent = markdownContent
+    /// Starts the `.chunk` animation for `content`, unless this DOM already
+    /// shows (or is still painting) it. Different content clears the page
+    /// and supersedes any run still in flight.
+    private func startChunkAnimation(_ content: String) {
+        guard viewModel.chunkedContent != content else { return }
+        if viewModel.chunkedContent != nil {
+            viewModel.webViewRef.evaluateJavaScript("resetAllContent();", completionHandler: nil)
+        }
+        viewModel.chunkedContent = content
+        viewModel.chunkRunID += 1
+        let chunks = splitMarkdownIntoChunks(content)
+        markdownChunks = chunks
+        MDLatexLog.debug("chunk animation start chunks=\(chunks.count)")
+        initializeForAnimation(
+            chunks: chunks,
+            chunkCompletion: { chunk, idx in
+                onChunkRendered?(chunk, idx)
+            },
+            completion: {
+                deliverCompletion("", for: content) // all chunks done
+            }
+        )
+    }
+
+    /// Delivers `onLoadingComplete` at most once per `content` on this
+    /// renderer. Every completion path goes through here, naming the
+    /// content it finished (not `markdownContent`, which is stale in an
+    /// `onChange` action).
+    func deliverCompletion(_ payload: String, for content: String) {
+        guard viewModel.completedContent != content else { return }
+        viewModel.completedContent = content
         onLoadingComplete?(payload)
+    }
+
+    /// What the end-of-stream reactor watches: the text and the flag together.
+    struct StreamState: Equatable {
+        let content: String
+        let isComplete: Bool
+    }
+
+    /// A watched value together with the view model it belongs to, so an
+    /// `onChange` action (which runs with the previous body's `self`) can
+    /// tell whether its `viewModel` is still the row's.
+    struct ForViewModel<Value: Equatable>: Equatable {
+        let value: Value
+        let viewModelID: ObjectIdentifier
+        init(_ value: Value, _ viewModel: ViewModel) {
+            self.value = value
+            self.viewModelID = ObjectIdentifier(viewModel)
+        }
     }
 }

@@ -251,7 +251,9 @@ struct HeightKey: Hashable {
 
     init(_ cellKey: String, _ width: CGFloat, _ templateSignature: String) {
         self.cellKey = cellKey
-        self.width = Int(width.rounded())
+        // `Int(_:)` traps on ±infinity and NaN (`width: .infinity` is a
+        // common SwiftUI idiom); such a width has no cached height anyway.
+        self.width = width.isFinite ? Int(width.rounded()) : -1
         self.templateSignature = templateSignature
     }
 }

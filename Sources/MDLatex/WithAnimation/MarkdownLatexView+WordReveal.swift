@@ -13,7 +13,6 @@
 //
 
 import SwiftUI
-import Down
 import WebKit
 
 // MARK: - Word-reveal (typewriter)
@@ -29,7 +28,7 @@ extension MarkdownLatexView {
         // this renderer completed before.
         viewModel.completedContent = nil
         guard !markdown.isEmpty else {
-            deliverCompletion("")
+            deliverCompletion("", for: markdown)
             return
         }
 
@@ -44,7 +43,7 @@ extension MarkdownLatexView {
         }
         guard !html.isEmpty else {
             // Nothing to reveal: done.
-            deliverCompletion("")
+            deliverCompletion("", for: markdown)
             return
         }
 
@@ -65,7 +64,7 @@ extension MarkdownLatexView {
         viewModel.webViewRef.evaluateJavaScript(js) { _, error in
             guard let error else { return }
             MDLatexLog.error("Word reveal failed: \(error)")
-            self.deliverCompletion("")
+            self.deliverCompletion("", for: markdown)
         }
     }
 

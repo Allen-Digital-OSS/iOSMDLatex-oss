@@ -77,11 +77,11 @@ final class HeightReportingTests: XCTestCase {
     /// After the settled report, a real change posts once (coalesced), and
     /// a no-op change posts nothing.
     @MainActor
-    func testLaterChangesAreCoalesced() {
+    func testLaterChangesAreCoalesced() throws {
         let (webView, recorder) = makePage()
         run("renderAllContent('<p>Short</p>');", in: webView)
         XCTAssertTrue(spin(timeout: 5) { recorder.reports.count == 1 })
-        let settled = recorder.reports[0].height
+        let settled = try XCTUnwrap(recorder.reports.first).height
 
         run("""
         const block = document.createElement('div');
@@ -92,8 +92,9 @@ final class HeightReportingTests: XCTestCase {
         XCTAssertTrue(spin(timeout: 5) { recorder.reports.count >= 2 })
         pause(0.8)
         XCTAssertEqual(recorder.reports.count, 2, "one coalesced post: \(recorder.reports)")
-        XCTAssertEqual(recorder.reports[1].settled, false)
-        XCTAssertGreaterThanOrEqual(recorder.reports[1].height, settled + 199)
+        let change = try XCTUnwrap(recorder.reports.dropFirst().first)
+        XCTAssertEqual(change.settled, false)
+        XCTAssertGreaterThanOrEqual(change.height, settled + 199)
 
         run("updateHeight(); updateHeight();", in: webView)
         pause(0.6)
