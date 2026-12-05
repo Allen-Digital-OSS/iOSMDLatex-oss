@@ -364,15 +364,17 @@ struct WebView: UIViewRepresentable {
             return .cancel
         }
 
-        // Exposed to Objective-C by selector explicitly: WebKit finds the
-        // delegate method by selector, and if this signature ever drifts from
-        // the SDK's (e.g. `@MainActor @Sendable` on the handler under Swift 6)
-        // a merely "nearly matching" method would silently stop being called
-        // and every navigation would be allowed.
+        // The handler type matches the SDK's exactly (`@MainActor @Sendable`):
+        // under strict concurrency a looser one no longer satisfies the
+        // requirement. The selector is spelled out so that, if the signature
+        // ever drifts again, the build fails on a selector clash instead of a
+        // "nearly matching" method silently never being called (which would
+        // allow every navigation).
+        @MainActor
         @objc(webView:decidePolicyForNavigationAction:decisionHandler:)
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             let policy = Self.policy(for: navigationAction.navigationType,
                                      url: navigationAction.request.url,
                                      isMainFrame: navigationAction.targetFrame?.isMainFrame ?? false)

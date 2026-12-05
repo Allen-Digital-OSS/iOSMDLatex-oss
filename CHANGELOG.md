@@ -60,8 +60,10 @@ throughout; see SECURITY.md.
   methods it called on its own parsed document, so it threw. It now calls
   the DOM prototypes' methods directly, and fails closed (renders nothing)
   if it throws.
-- The link-blocking navigation delegate is exposed by selector, so it keeps
-  being called if its Swift signature drifts from the SDK's under Swift 6.
+- The link-blocking navigation delegate matches the SDK's `@MainActor
+  @Sendable` handler, so the package builds under strict concurrency, and is
+  pinned to its selector, so a future signature drift fails the build rather
+  than silently allowing every navigation.
 - `width: .infinity` (or NaN) crashed (`Int(_:)` on a non-finite value).
 - A WebView the full pool refused could be deallocated on a background
   queue; it is now released on the main thread.
