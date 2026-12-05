@@ -1,483 +1,479 @@
 # MDLatex
 
-A powerful Swift package for seamlessly rendering Markdown with LaTeX support. Features include **GitHub Flavored Markdown support**, customizable themes, smooth animations, fluent API modifiers, designed for effortless integration into your apps.
+MDLatex renders Markdown with embedded LaTeX inside a SwiftUI view, using a bundled
+copy of KaTeX in an offline `WKWebView`. It is built for chat-style surfaces: content
+can be painted in one shot, streamed token-by-token, or revealed word-by-word; WebViews
+and view models are pooled and LRU-cached so a long conversation does not spawn one
+WebContent process per message. Skins let the host app restyle the same markdown, for
+example as a ruled notebook page, with its own CSS and script.
 
----
+[![CI](https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/actions/workflows/ci.yml/badge.svg)](https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/actions/workflows/ci.yml)
+![SwiftPM](https://img.shields.io/badge/SwiftPM-compatible-brightgreen.svg)
+![Swift 5.7](https://img.shields.io/badge/Swift-5.7-orange.svg)
+![iOS 14+](https://img.shields.io/badge/iOS-14%2B-blue.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-lightgrey.svg)
 
 ## Features
-- **Markdown and LaTeX Rendering:** Combines the power of Markdown and LaTeX to deliver beautifully rendered content.
-- **GitHub Flavored Markdown Support:** Full support for tables, strikethrough text, task lists, code blocks, and all GFM features.
-- **Enhanced Table Processing with LaTeX & Markdown:** Robust table parsing that handles LaTeX expressions and full Markdown formatting within table cells 
-- **Advanced Table Support:** Works with complex malformed tables with images, multiline content, and various structures.
-- **Generic Table Support:** Works with any table format or structure without hardcoded patterns or content-specific logic.
-- **Customizable Themes:** Modify background color, font size, font family, and more to suit your app's design.
-- **Chunk-based Animations:** Render content in chunks for a smooth and dynamic user experience with full table support.
-- **Fluent Modifiers:** Easily configure the rendering behavior with a fluent API.
-- **Caching for Optimized Performance:** Non-animated rendering supports caching for repeated content.
-- **Production-Ready Performance:** Optimized code with clean architecture for high-performance rendering.
-- **Cross-platform Support:** Compatible with iOS 14.0+.
 
----
+- Markdown plus LaTeX in a single pass — math is lifted out before parsing and restored
+  afterwards, so it is never mangled by the Markdown engine.
+- Three animation modes: `.chunk` (block-level), `.token` (true streaming), `.words`
+  (typewriter reveal).
+- Offline KaTeX 0.16.22 with `mhchem`; no CDN, no network fetch for math assets.
+- Skins: the host app passes its own CSS (plus an optional script, fonts and images) to
+  restyle replies, with no fork and no extra repository.
+- Theming: background, ink colour, font size, and a font family: the bundled default
+  (Plus Jakarta Sans Medium) or any TTF in the host app bundle.
+- Markdown pipe tables via a built-in preprocessor, including LaTeX and inline Markdown
+  inside cells.
+- Image tap callbacks for wiring up a full-screen viewer.
+- WebView pool, prewarming, LRU view-model cache, and automatic drain on memory warnings.
+- Stable row heights: one settled height report per render, a measured-height cache, and
+  `estimatedHeight` / `onHeightChange` so your app can persist heights.
+- Defense in depth: per-load CSP nonce plus a DOM sanitizer on every `innerHTML` sink.
+
+## Requirements
+
+- iOS 14.0+ (UIKit/WebKit — this package is **iOS-only**; it does not build for macOS)
+- Swift 5.7 / Xcode 14+
+- One dependency: [Down](https://github.com/johnxnguyen/Down) 0.11+ (cmark)
 
 ## Installation
 
-### Swift Package Manager
-Add the following to your `Package.swift`:
+Swift Package Manager — add to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Allen-Digital-OSS/iOSMDLatex-oss", from: "1.0.3")
+.package(url: "https://github.com/Allen-Digital-OSS/iOSMDLatex-oss", from: "3.1.0")
 ```
 
-Include `MDLatex` as a dependency for your target:
+and to your target:
 
 ```swift
-.target(name: "YourTarget", dependencies: ["MDLatex"]),
+.target(name: "YourTarget", dependencies: [.product(name: "MDLatex", package: "iOSMDLatex-oss")]),
 ```
 
-Or add it via Xcode:
-1. Navigate to `File > Add Packages`.
-2. Enter the repository URL: `https://github.com/Allen-Digital-OSS/iOSMDLatex-oss`.
-3. Choose the latest version and integrate it into your project.
+The package identity comes from the repository URL, so the `package:` label is
+`iOSMDLatex-oss`; the module you `import` is `MDLatex`.
 
----
+Or in Xcode: **File > Add Package Dependencies**, enter
+`https://github.com/Allen-Digital-OSS/iOSMDLatex-oss`, pick 3.1.0 or later and add the
+`MDLatex` library to your app target.
 
-## What's New
+> **Pin 3.1.0 or later.** The `v2.2.0` tag in this repository points at 1.0.x code, not at
+> 2.2.0. Versions 2.x were never published here; 3.1.0 is the first release after 1.0.x.
 
-🚀 **Enhanced Table Cell Processing & Image Interaction:**
-- **✅ LaTeX in Table Cells**: LaTeX expressions now render perfectly within table cells
-- **✅ Markdown in Table Cells**: Bold, italic, links, code, strikethrough formatting all work in table cells  
-- **✅ Mixed Content Support**: Combine LaTeX math and Markdown formatting in the same table cell
-- **✅ Image Tap Callbacks**: Tap any image to get its URL for full-screen viewers or other actions
-- **✅ Visual Image Feedback**: Images show hover effects and pointer cursor to indicate interactivity
-- **✅ Robust Processing**: Enhanced placeholder restoration handles HTML-escaped contexts
-- **✅ Backward Compatible**: All existing functionality preserved
-
-**Example of new capabilities:**
-```swift
-let advancedTable = """
-| **Mass of the planet** | **Radius of the planet** | **Acceleration due to gravity** |
-| --- | --- | --- |
-| \\( 2M \\) | \\( 2R \\) | \\( \\frac{GM}{2R^2} \\) |
-| \\( 4M \\) | \\( \\frac{R}{2} \\) | \\( \\frac{16GM}{R^2} \\) |
-| **Bold text** | *Italic text* | `Code snippet` |
-| [Link text](https://example.com) | ~~Strikethrough~~ | Normal text |
-"""
-
-MDLatex.render(markdown: advancedTable)
-```
-
----
-
-## Usage
-
-### Basic Usage
-Render Markdown with embedded LaTeX expressions and GitHub Flavored Markdown features:
+## Quick start
 
 ```swift
+import SwiftUI
 import MDLatex
 
-struct ContentView: View {
-    @State private var renderingComplete = false
-    var body: some View {
-        VStack {
-            if renderingComplete {
-                Text("Rendering Complete!")
-                    .font(.headline)
-                    .padding()
-            }
+struct AnswerView: View {
+    let markdown: String
 
-            MDLatex.render(
-                markdown: """
-                # Photosynthesis with GitHub Flavored Markdown
-
-                Photosynthesis is the process by which green plants convert light energy into chemical energy.
-
-                ## Key Points:
-                - [x] **Definition**: Plants make their own food using sunlight, CO₂, and water
-                - [x] **Equation**: \\[6CO_2 + 6H_2O + light \\ energy \\rightarrow C_6H_{12}O_6 + 6O_2\\]
-                - [ ] ~~Old understanding~~ **New research**: Two main stages
-
-                ### Comparison Table:
-                | Component         | Role in Photosynthesis                          | Location |
-                |--------------------|--------------------------------------------------|----------|
-                | Sunlight          | Provides energy for light-dependent reactions   | Thylakoid |
-                | Chlorophyll       | Absorbs light energy                            | Chloroplast |
-                | Water (H₂O)       | Source of electrons, releases O₂                | Stroma |
-                | Carbon Dioxide    | Used in Calvin cycle to produce glucose         | Stroma |
-
-                ### Code Example:
-                ```python
-                def photosynthesis(sunlight, co2, water):
-                    return glucose + oxygen
-                ```
-
-                > **Note**: This is a simplified representation of the complex biochemical process.
-
-                **Math Formula**: The efficiency can be calculated as \\(E = \\frac{glucose}{energy_{input}} \\times 100\\%\\)
-                """,
-                theme: ThemeConfiguration(
-                    backgroundColor: Color.clear,
-                    fontColor: Color.black,
-                    fontSize: 16,
-                    fontFamily: "Arial",
-                    userInteractionEnabled: true
-                ),
-                animation: AnimationConfiguration(isEnabled: true, chunkRenderingDuration: 0.4),
-                width: UIScreen.main.bounds.width - 32,
-                onComplete: { _ in
-                    /// to do on complete rendering 
-                },
-                onChunkRendered: { _, _ in
-                    /// to do on chunk rendered
-                }
-            )
-        }
-    }
-}
-```
-
----
-
-### Image Tap Handling
-MDLatex now supports **image tap callbacks** for implementing full-screen image viewers:
-
-```swift
-struct ContentView: View {
-    @State private var showFullScreenImage = false
-    @State private var selectedImageUrl = ""
-    
     var body: some View {
         MDLatex.render(
-            markdown: """
-            # Images with Tap Support
-            
-            ![Sample Image](https://picsum.photos/300/200)
-            
-            | Description | Image |
-            |-------------|-------|
-            | **Photo 1** | ![Photo](https://picsum.photos/150/100?random=1) |
-            | **Photo 2** | ![Photo](https://picsum.photos/150/100?random=2) |
-            """,
-            onImageTapped: { imageUrl in
-                selectedImageUrl = imageUrl
-                showFullScreenImage = true
+            markdown: markdown,
+            theme: ThemeConfiguration(
+                backgroundColor: .clear,
+                fontColor: .black,
+                fontSize: 16,
+                fontFamily: "PlusJakartaSans-Medium"
+            ),
+            width: UIScreen.main.bounds.width - 32,
+            onComplete: { html in
+                print("rendered \(html.count) chars of HTML")
+            },
+            onImageTapped: { url in
+                print("tapped image: \(url)")
             }
         )
-        .sheet(isPresented: $showFullScreenImage) {
-            FullScreenImageViewer(imageUrl: selectedImageUrl)
-        }
     }
 }
 ```
 
-**Features:**
-- ✅ **Tap Detection**: Automatically detects taps on any image in the rendered content
-- ✅ **URL Extraction**: Provides the complete image URL when tapped
-- ✅ **Visual Feedback**: Images show hover effects and pointer cursor
-- ✅ **Table Support**: Works with images in table cells
-- ✅ **Full Integration**: Compatible with both animated and non-animated rendering
+With the default `AnimationConfiguration()` (animations off) the content is converted to
+HTML once, cached per view model, and injected in a single call.
 
----
+## Streaming and animation
 
-### Enhanced Table Processing
-MDLatex now features **complete LaTeX and Markdown support within table cells**:
+`AnimationConfiguration(isEnabled:chunkRenderingDuration:mode:msPerWord:)` selects the
+strategy. `.token` is always active even when `isEnabled` is `false` — passing the mode
+is an explicit opt-in; `.chunk` and `.words` honour `isEnabled`.
+
+| Mode | Use it when | Cadence knob |
+| --- | --- | --- |
+| `.chunk` (default) | You have the full text and want cheap block-by-block reveal. Splits on `\n\n` and injects one block per tick. | `chunkRenderingDuration` (seconds per block) |
+| `.token` | You are appending model output as it arrives. Each new prefix delivers a delta into a plaintext tail, promoted into parsed Markdown at paragraph / fence / math boundaries. | — |
+| `.words` | The reply is already complete and you want an Android-style typewriter. The whole text is parsed and KaTeX-rendered once, then words fade in on a CSS delay ladder — math, code, and tables are never fragmented. | `msPerWord` (default 40) |
 
 ```swift
 MDLatex.render(
-    markdown: """
-    # Advanced Table with Mixed Content
-    
-    | **Physics Formulas** | **Description** | **Applications** |
-    |----------------------|-----------------|------------------|
-    | \\( E = mc^2 \\) | *Einstein's mass-energy equivalence* | `Nuclear physics` |
-    | \\( F = ma \\) | **Newton's second law** | [Classical mechanics](https://example.com) |
-    | \\( \\frac{1}{2}mv^2 \\) | ~~Potential~~ **Kinetic energy** | Motion analysis |
-    | \\( \\sum_{i=1}^n F_i = 0 \\) | *Equilibrium condition* | `Statics problems` |
-    
-    ## What Works in Table Cells:
-    - ✅ **LaTeX expressions**: \\( \\frac{a}{b} \\), \\( x^2 \\), \\[ \\int f(x)dx \\]
-    - ✅ **Bold formatting**: **bold text**
-    - ✅ **Italic formatting**: *italic text*
-    - ✅ **Code formatting**: `inline code`
-    - ✅ **Links**: [link text](url)
-    - ✅ **Strikethrough**: ~~crossed out text~~
-    - ✅ **Mixed content**: **Bold** with \\( math \\) and `code`
-    """,
-    theme: ThemeConfiguration(
-        backgroundColor: .white,
-        fontColor: .black,
-        fontSize: 16
-    )
+    markdown: message.text,                       // grows as tokens arrive
+    theme: theme,
+    animation: AnimationConfiguration(mode: .token),
+    width: maxWidth,
+    cellKey: "\(message.id)",
+    isStreamComplete: message.isFinished,
+    onComplete: { _ in viewModel.markRendered(message.id) }
 )
 ```
 
----
+### cellKey
 
-### GitHub Flavored Markdown Features
-MDLatex supports all GitHub Flavored Markdown features:
+`cellKey` is the identity of the logical cell. The same key returns the same view model,
+which means the same `WKWebView` with its KaTeX skeleton already loaded and its HTML
+cache intact — so a chat row that scrolls off and back does not reload the template.
+Pass a stable message id.
+
+**A `cellKey` must be unique per visible instance.** Two views on screen with the same key
+share one view model and one `WKWebView`, and UIKit can show a view in only one place.
+When `cellKey` is `nil` or empty, each view instance gets its own key (kept for the
+lifetime of that view), so two identical replies never share a WebView — but a view
+SwiftUI recreates starts over. In `.token` and `.words` mode a missing `cellKey` logs a
+warning in DEBUG builds.
+
+### isStreamComplete
+
+`.token` only. Set it to `true` on the final render so the residual tail is force-committed
+even without a syntactic boundary, and `onComplete` fires. It is a no-op in the other
+modes.
+
+### onComplete payload
+
+The completion string is not the same in every mode. Treat it as a signal, and read the
+markdown you already own rather than the payload, unless you specifically need the HTML:
+
+| Mode | `onComplete` receives |
+| --- | --- |
+| Animations disabled | The final rendered HTML string (or the cached HTML on a repeat render) |
+| `.chunk` | An empty string, after the last chunk is injected |
+| `.token` | The complete markdown source, once on `isStreamComplete` |
+| `.words` | An empty string, after the last word's fade ends |
+
+`onChunkRendered(chunk, index)` fires **only** in animated `.chunk` mode. `onImageTapped`
+works in every mode.
+
+These are parameters of `MDLatex.render(...)`, not view modifiers — there is no public
+`.onComplete { }` / `.onChunkRendered { }` chained onto the returned view.
+
+### Heights
+
+The view sizes itself to its content. The page reports its height once per render, after
+fonts have loaded and layout has settled; later real changes (an image arriving, streamed
+text) are coalesced to at most one report per frame. Reports from the empty skeleton or a
+superseded render are ignored.
+
+MDLatex remembers the last measured height per `cellKey`, width (rounded to a point) and
+theme, for up to 500 cells, so a row scrolling back in mounts at its size. To keep heights
+across launches, persist them yourself:
 
 ```swift
 MDLatex.render(
-    markdown: """
-    # GFM Features Demo
-    
-    ## Tables
-    | Feature | Status | Description |
-    |---------|--------|-------------|
-    | Tables | ✅ | Full table support with styling |
-    | Strikethrough | ✅ | ~~Old text~~ **New text** |
-    | Task Lists | ✅ | Interactive checkboxes |
-    
-    ## Task Lists
-    - [x] Completed task
-    - [ ] Pending task
-    - [x] ~~Cancelled~~ Completed task
-    
-    ## Code Blocks
-    ```swift
-    let renderer = MDLatex.render(markdown: content)
-    ```
-    
-    ## Other Features
-    > Blockquotes are supported with proper styling
-    
-    **Bold**, *italic*, and `inline code` work perfectly.
-    
-    Horizontal rules work too:
-    
-    ---
-    
-    Math still works: \\(E = mc^2\\) and \\[\\sum_{i=1}^{n} x_i\\]
-    """,
-    theme: ThemeConfiguration(
-        backgroundColor: .white,
-        fontColor: .black,
-        fontSize: 16
-    ),
-    animation: AnimationConfiguration(isEnabled: false)
+    markdown: message.text,
+    theme: theme,
+    width: maxWidth,
+    cellKey: "\(message.id)",
+    estimatedHeight: message.cachedHeight,           // used when MDLatex has no measurement
+    onHeightChange: { height in store.saveHeight(height, for: message.id) }
 )
 ```
 
----
+The view does not shrink below its initial height (the cached measurement, else
+`estimatedHeight`) until the page has confirmed its content height; growth — streaming,
+the `.words` reveal — is applied as it happens.
 
-### Advanced Table Support
-MDLatex features **robust, generic table processing** that can handle complex and malformed table structures:
+## Theming
 
 ```swift
-MDLatex.render(
-    markdown: """
-    # Complex Table Example
-    
-    | **Complex Tables** |
-    | --- |
-    | **Convex Mirror** | **Side View Mirror** |
-    | ![image](https://example.com/mirror1.png)  
-    - Used at sharp corners to see traffic
-    - Placed in shops for security
-    - **Virtual, erect, smaller images** | ![image](https://example.com/mirror2.png)  
-    - Helps drivers see traffic behind
-    - Mounted on vehicle sides
-    - Images are **virtual, erect, smaller** |
-    
-    ## Features:
-    - ✅ **Multi-line cell content** with images and bullet points
-    - ✅ **Generic parsing** that works with any table structure
-    - ✅ **No hardcoded patterns** - adapts to any content format
-    - ✅ **Markdown processing** within table cells (bold, images, lists)
-    - ✅ **LaTeX expressions** within table cells - **NEW in v2.0.1!**
-    - ✅ **Works in both animation modes** (chunked and non-animated)
-    """,
-    theme: ThemeConfiguration(
-        backgroundColor: .white,
-        fontColor: .black,
-        fontSize: 16
-    ),
-    animation: AnimationConfiguration(isEnabled: true, chunkRenderingDuration: 0.4)
+ThemeConfiguration(
+    backgroundColor: .clear,      // .clear maps to CSS `transparent`
+    fontColor: .black,
+    fontSize: 16,                 // px in the WebView
+    fontFamily: "PlusJakartaSans-Medium", // default; ships with the library
+    userInteractionEnabled: true,
+    style: .standard
 )
 ```
 
-**Key Capabilities:**
-- **Complex Structures:** Handles malformed tables with inconsistent formatting
-- **Multi-line Content:** Supports images, bullet points, and text spanning multiple lines within cells
-- **Generic Processing:** Uses structural analysis instead of hardcoded patterns
-- **Enhanced Cell Processing:** Full markdown AND LaTeX processing within individual table cells
-- **Animation Support:** Works seamlessly in both chunked and non-animated rendering modes
+`fontFamily` resolves to a real `@font-face`: MDLatex looks for `<fontFamily>.ttf` in its
+own bundle first (`Sources/MDLatex/Fonts/`, which holds the default theme's
+`PlusJakartaSans-Medium`), then in your app's main bundle. The file is served to the page
+by MDLatex's `mdl-resource:` URL scheme handler, not inlined, so a page doesn't carry the
+font's bytes. If no file matches, it falls back to a `local(...)` system stack and logs an
+error — so ship `MyFont.ttf` as a bundle resource and pass `fontFamily: "MyFont"`.
 
----
+`fontFamily` may name a single weight (e.g. `"MyFont-Medium"`). If a heavier face of the same
+family sits in the same folder (e.g. `MyFont-Bold.ttf`; files named like the family are tried
+first), the one closest to bold is served too, so headings and `**bold**` use it instead of
+WebKit's synthetic bold.
 
-### Customizing the Theme
-Configure the theme using the fluent API:
+Use `theme.with(style:)` to keep one chat theme and flip only the skin per message.
 
-```swift
-MDLatex.render(
-    markdown: """
-    # Custom Theme Example
-    
-    This content will be rendered with custom styling.
-    
-    | Feature | Customizable | Math Example |
-    |---------|-------------|--------------|
-    | Font | ✅ | \\( f(x) = ax + b \\) |
-    | Colors | ✅ | **Bold text** |
-    | Size | ✅ | `Code snippet` |
-    
-    Math: \\(E = mc^2\\)
-    """,
-    theme: ThemeConfiguration(
-        backgroundColor: .blue,
-        fontColor: .white,
-        fontSize: 20,
-        fontFamily: "Helvetica",
-        userInteractionEnabled: true
-    ),
-    animation: AnimationConfiguration(isEnabled: false),
-    width: UIScreen.main.bounds.width - 32
-)
-```
+## Skins
 
----
-
-### Animating Content
-Enable chunk-based animations for rendering large content:
+`.standard` is the plain template. Any other look is a **skin** your app supplies: a
+stylesheet, and optionally a script, that MDLatex inlines into the page. Put the files in
+your app bundle and load them by name:
 
 ```swift
-MDLatex.render(
-    markdown: """
-    # Animated Content Example
-    
-    ## Chunk 1
-    This is the first chunk with **bold text** and a table:
-    
-    | Feature | Status | Math |
-    |---------|--------|------|
-    | Animation | ✅ | \\( \\alpha = \\frac{\\pi}{4} \\) |
-    
-    ## Chunk 2
-    - [x] Task lists work
-    - [ ] Pending item
-    
-    Math: \\(f(x) = x^2\\)
-    
-    ## Chunk 3
-    > This is a blockquote in the final chunk
-    
-    ~~Old content~~ **New content**
-    """,
-    theme: ThemeConfiguration(
-        backgroundColor: .white,
-        fontColor: .black,
-        fontSize: 16,
-        fontFamily: "Arial"
-    ),
-    animation: AnimationConfiguration(isEnabled: true, chunkRenderingDuration: 0.3)
-)
-```
-
-Use `onChunkRendered` and `onComplete` for callbacks:
-
-```swift
-MDLatex.render(
-    markdown: """
-    # Animated GFM Content
-    
-    ## Tables with LaTeX
-    | Feature | Support | Formula |
-    |---------|---------|---------|
-    | GFM | ✅ | \\( \\sum_{i=1}^n i \\) |
-    | LaTeX | ✅ | \\( E = mc^2 \\) |
-    
-    ## More content...
-    """,
-    animation: AnimationConfiguration(isEnabled: true, chunkRenderingDuration: 0.4)
-)
-.onChunkRendered { chunk, index in
-    print("Rendered chunk \(index): \(chunk)")
+// App bundle: paper.css, plus optional paper.js and any fonts/images paper.css references.
+enum ReplySkins {
+    static let paper: RenderStyle = {
+        do {
+            return try RenderStyle.skin(named: "paper")
+        } catch {
+            assertionFailure("paper skin: \(error)")   // RenderStyleError
+            return .standard
+        }
+    }()
 }
-.onComplete { finalHTML in
-    print("Rendering complete: \(finalHTML)")
-}
+
+MDLatex.render(
+    markdown: message.text,
+    theme: chatTheme.with(style: message.isPaper ? ReplySkins.paper : .standard),
+    width: maxWidth,
+    cellKey: "\(message.id)"
+)
 ```
 
----
+`try RenderStyle.skin(named:in:subdirectory:)` reads `<name>.css` and `<name>.js` from any
+bundle (pass `subdirectory:` for a folder reference) and caches the result — a failure too.
+To build a skin in code, use `try RenderStyle(name:css:script:resourceBundle:)`. Both throw
+`RenderStyleError`:
 
-### Caching Content
-Take advantage of caching in non-animated mode:
+| Error | When |
+| --- | --- |
+| `.invalidName(name)` | the name isn't `[a-z][a-z0-9-]*` |
+| `.stylesheetNotFound("<name>.css")` | `skin(named:)` found no stylesheet |
+| `.resourceNotFound(url)` | a relative `url(...)` names no file inside the bundle's resource directory, or no `resourceBundle` was given |
 
-It by default caches the contents once rendered so you wont see a rerendering jitter
+### Writing a skin
 
----
+- **Name.** Lowercase, `[a-z][a-z0-9-]*`. It is stamped on `<body>` as a class; an
+  invalid name throws `RenderStyleError.invalidName`.
+- **Scope every rule** to `body.<name>` or `.<name>`, so nothing leaks into other replies.
+- **Page structure.** These are stable across releases:
 
-## How It Works
+  | Element | What it holds |
+  | --- | --- |
+  | `body.<name>` | the page; the theme's font, colour and size are set here |
+  | `#page.mdl-page` | the card around the reply; paint backgrounds and borders here |
+  | `#content.mdl-content` | the parsed Markdown blocks |
+  | `#stream-tail.mdl-stream-tail` | the plain-text tail while `.token` streams |
 
-1. **Markdown Parsing:** Uses [Down](https://github.com/johnxnguyen/Down) to convert GitHub Flavored Markdown into HTML with native GFM table support.
-2. **Enhanced Table Processing:** Custom table parser handles LaTeX expressions and full Markdown formatting within table cells with robust placeholder restoration.
-3. **LaTeX Handling:** Extracts LaTeX expressions with a custom parser and injects them into the HTML using KaTeX with robust timing controls.
-4. **Dynamic Rendering:** Supports chunk-based or one-go rendering with identical table processing capabilities in both modes.
-5. **WebView Integration:** Leverages `WKWebView` for rendering HTML and JavaScript for KaTeX rendering with optimized performance.
-6. **GitHub Flavored Markdown:** Full support for tables, strikethrough, task lists, and enhanced code blocks with production-ready optimization.
+  The template's own rules on these have zero specificity (`:where(#content)`), so any
+  `.mdl-*` rule in a skin wins.
+- **Fonts and images.** Reference them relative to the stylesheet, as you normally would:
+  `@font-face { font-family: 'Hand'; src: url('Hand.ttf'); }`. MDLatex resolves each one
+  next to the stylesheet, then from the bundle's resource directory, and rewrites it to an
+  `mdl-resource://…` URL that its scheme handler serves (only files a skin or theme
+  registered are served). A `?query` or `#fragment` is ignored. A reference must stay
+  inside the resource directory: `../` that leaves it, a protocol-relative `//host/…`, or a
+  missing file throws `RenderStyleError.resourceNotFound`. `data:` URLs are kept as
+  written; `https:` works for images but not fonts (the page's CSP refuses remote fonts).
+- **Script (optional).** It runs once in `<head>` under the page's CSP nonce. To react to
+  rendering, set hooks:
 
----
+  ```js
+  window.MDLatexSkin = {
+      apply(body) { /* once, after the page loads: measure, set CSS variables */ },
+      afterRender(container) { /* after each render pass and late font loads */ }
+  };
+  ```
+
+  The page re-measures its height after the hooks run, so layout changes are picked up.
+- **Trust.** A skin is the host app's own code. Reply HTML can't reuse a skin's classes:
+  the sanitizer strips every class except `language-*`.
+- **Updates.** A skin's identity includes its content, so a changed CSS or script reloads
+  the replies that show it. Create skins once (a `static let`); `skin(named:)` caches
+  anyway.
+
+## Math
+
+- Delimiters: `\(inline\)` and `\[display\]`. **`$` and `$$` are not delimiters** — `$` is
+  escaped on the way into the WebView so prices and shell snippets render as text.
+- KaTeX 0.16.22 is vendored in `Sources/MDLatex/KatexAssets` together with `auto-render`,
+  `mhchem` (so `\ce{...}` works), and the woff2 font files. Nothing is fetched from a CDN.
+- Math is extracted to placeholders before Markdown parsing and reinserted into the HTML
+  afterwards, including inside table cells, so the Markdown engine never sees LaTeX.
+
+## Tables
+
+The bundled cmark build has no GFM table extension, so MDLatex preprocesses pipe tables
+into HTML itself before handing the text to Down. What the preprocessor handles:
+
+- A header row containing `|` followed by a separator row containing `|` and `-`.
+- Each cell is parsed as Markdown (bold, italic, links, inline code, images) with the
+  wrapping `<p>` stripped.
+- LaTeX inside cells, because extraction happens before table processing.
+
+Known limits: column alignment in the separator row is ignored, and a row is only
+consumed while it keeps containing `|`. Empty cells in the middle of a row (`| a || c |`)
+are kept so columns stay aligned.
+
+Because cmark runs without GFM extensions, **strikethrough (`~~text~~`), task lists
+(`- [x]`), and GFM autolinks are not supported**. Headings, lists, emphasis, blockquotes,
+fenced code, images, links, and horizontal rules all work.
+
+## Security
+
+Chat and model output is untrusted, so the render path is hardened twice:
+
+- **CSP.** The skeleton ships a `Content-Security-Policy` meta with `default-src 'none'`,
+  `connect-src 'none'`, `base-uri 'none'`, `object-src 'none'`, and `script-src` limited
+  to a fresh, per-load, CSPRNG-generated nonce. Only the template's own script tags (and a
+  skin's script) carry the nonce, so injected inline handlers and `javascript:` URLs cannot
+  execute. Images are allowed over `https:`, `data:`, `blob:` and `mdl-resource:`; fonts
+  from the bundle (`file:`), `mdl-resource:` and `data:`; everything else is denied.
+- **Sanitizer.** Every string that reaches an `innerHTML` sink is first parsed in an inert
+  `DOMParser` document, stripped of dangerous elements (`script`, `iframe`, `style`,
+  `object`, …), of all `on*` attributes, and of `javascript:` / `vbscript:` /
+  `data:text/html` URLs. Only `language-*` classes survive (the fenced-code language), so
+  reply HTML can't borrow a skin's look. LaTeX is plain text at that point and
+  round-trips untouched.
+- **No CDN.** KaTeX and its fonts are loaded from the package bundle over the
+  `loadHTMLString` base URL; a skin's CSS and script are inlined and its fonts and images
+  come from your bundle over `mdl-resource:`.
+
+## Performance and memory
+
+- **WebView pool.** `WebViewPool.shared` keeps at most 3 idle `WKWebView`s (2 on devices
+  with ≤4 GiB RAM), clearing delegates and script handlers before a WebView re-enters the
+  pool. A WebView goes back to the pool only once no row shows it.
+- **Prewarming.** Call `WebViewPool.shared.prewarm(count: 3)` from the screen that leads
+  into the chat so the cold `WKWebView` allocations are paid before the first cell renders.
+  Allocation is staggered one WebView per main-runloop hop, so it never freezes a
+  transition; the call is idempotent per process and capped to the pool size.
+- **View-model store.** `MarkdownLatexViewModelStore` is a process-wide LRU of view models
+  keyed by `cellKey`, capacity 12 (4 on ≤4 GiB devices). Each entry pins one live
+  WebContent process, so the capacity is deliberately near the visible-window size. A view
+  model whose row is on screen is never evicted or dropped, so the store exceeds its
+  capacity only by the visible rows beyond it.
+- **Process budget.** Live `WKWebView`s ≤ pool size + store capacity + visible rows beyond
+  the capacity: 3 + 12 normally, 2 + 4 on a ≤4 GiB device.
+- **Draining.** `MDLatex.releaseCachedRenderers()` empties the store and returns every
+  WebView no row shows to the pool; rows still on screen release theirs when they go —
+  call it on chat dismiss. On `UIApplication.didReceiveMemoryWarningNotification` the store
+  drains the same way and the pool drops its idle WebViews.
+
+```swift
+WebViewPool.shared.prewarm(count: 3)   // before pushing the chat screen
+MDLatex.releaseCachedRenderers()       // on dismiss
+```
 
 ## Architecture
 
-- **`AnimationConfiguration`:** Defines animation settings like duration and toggle for enabling animations.
-- **`ThemeConfiguration`:** Handles theme properties like colors, font size, and font family.
-- **`MarkdownLatexView`:** The main SwiftUI view for rendering Markdown and LaTeX with KaTeX loading detection.
-- **`MarkdownLatexParser`:** Enhanced utility for extracting and reinjecting LaTeX expressions with HTML-escape handling.
-- **`Enhanced Table Engine`:** Processes LaTeX expressions and Markdown formatting within table cells with robust placeholder restoration.
-- **`katex_template.html`:** Optimized HTML template for KaTeX rendering with performance enhancements.
-- **`Dual Rendering Modes`:** Both animated (chunked) and non-animated rendering with identical enhanced table processing capabilities.
+- `MDLatex` — public entry point: `render(...)` and `releaseCachedRenderers()`.
+- `MarkdownLatexView` — the SwiftUI view; owns state, dispatches on `AnimationMode`.
+- `MarkdownLatexViewModelStore` — process-wide LRU of view models (and heights) by cell key.
+- `WebViewPool` — reusable `WKWebView`s with optional prewarming, and which rows own each.
+- `WebView` — `UIViewRepresentable` bridge: a container that hosts the view model's
+  WebView (swapped if the view model changes); handles `contentHeight`, `imageTapped`, and
+  `animationComplete` script messages plus WebContent-process termination.
+- `ResourceSchemeHandler` — serves registered skin and theme fonts and images over
+  `mdl-resource:`.
+- `ThemeConfiguration` — colours, font and skin; `RenderStyle` — a skin and how it is
+  loaded and inlined.
+- `AnimationConfiguration` / `AnimationMode` — strategy and cadence.
+- `MarkdownLatexParser` — LaTeX extraction to placeholders and restoration into HTML.
+- `Resources/katex_template.html` — skin-agnostic skeleton: CSP, sanitizer, KaTeX
+  bootstrap, and the `apply` / `afterRender` skin hooks.
+- `KatexAssets/` — vendored KaTeX, auto-render, mhchem, fonts.
 
----
+## Contributing and testing
 
-## Example Project
+Fork, branch, and open a pull request; bugs and feature requests go to the
+[issue tracker](https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/issues). See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the details and [SECURITY.md](SECURITY.md) for
+reporting a vulnerability.
 
-https://github.com/user-attachments/assets/d3984f54-8272-4a7f-9c43-5a7de3da017f
+This is an iOS-only package, so `swift build` / `swift test` fail on macOS (no UIKit).
+Use xcodebuild against a simulator:
 
----
+```sh
+xcodebuild build -scheme MDLatex -sdk iphonesimulator \
+  -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation
 
-## Changelog
-🚀 **Enhanced Table Cell Processing & Image Interaction:**
-- ✅ **Fixed LaTeX rendering in tables:** LaTeX expressions now render properly within table cells
-- ✅ **Fixed Markdown rendering in tables:** Bold, italic, links, code, and strikethrough formatting now work in table cells
-- ✅ **Enhanced table processing:** Improved HTML generation for tables with mixed content
-- ✅ **Image tap callbacks:** Added `onImageTapped` parameter for handling image taps with URL extraction
-- ✅ **Interactive image styling:** Images now show visual feedback (hover effects, pointer cursor)
-- ✅ **Comprehensive testing:** Added extensive test coverage for table functionality and image callbacks
-- ✅ **Backward compatibility:** All existing functionality preserved
+xcrun simctl list devices available | grep iPhone   # pick a UDID
+xcodebuild test -scheme MDLatex \
+  -destination 'platform=iOS Simulator,id=<SIM_UDID>' -skipPackagePluginValidation
+```
 
-**Technical Details:**
-- Enhanced `MarkdownLatexParser.restoreLatexSegments()` to handle HTML-escaped placeholders
-- Added `processTableCellMarkdown()` function for proper cell content processing
-- Implemented JavaScript-to-native bridge for image tap detection via `WKScriptMessageHandler`
-- Added `onImageTapped` fluent modifier and callback parameter to main render function
-- Updated WebView coordinator to handle `imageTapped` messages from JavaScript
-- Enhanced HTML template with image click handlers and visual feedback CSS
-- Updated both animated and non-animated rendering pipelines
-- Improved placeholder restoration logic for complex HTML contexts
+Lint with SwiftLint against the repository's `.swiftlint.yml`:
 
----
+```sh
+swiftlint --strict
+```
 
-## Contributions
+## What's new in 3.1.0
 
-We welcome contributions! To get started:
-1. Fork the repository.
-2. Create a feature branch.
-3. Submit a pull request.
+- **Inline math sits on the line.** Inline formulas no longer float above the surrounding
+  text; fractions and subscripts hang below the baseline as in print.
+- **A single newline is a line break.** Lines such as multiple-choice options sent one per
+  line, without blank lines between them, now render on separate lines. A blank line still
+  starts a new paragraph. If you relied on single newlines joining into one line, join
+  them before rendering.
 
-For bugs or feature requests, open an issue in the repository.
+## What's new in 3.0.0
 
----
+- **Skins from the host app.** `RenderStyle` is now a value any app can create, from files
+  (`try RenderStyle.skin(named:)`) or from code. Fonts and images a skin references are
+  served from your bundle automatically.
+- **Height API.** `estimatedHeight` and `onHeightChange` on `MDLatex.render(...)`; one
+  settled height report per render instead of several.
+- **No skin ships in the package.** The notebook skin and its Kalam font moved out; the
+  package is smaller and apps ship the looks they want as their own skins.
+- **Includes 2.5.0–2.5.3.** The inline-image border, hover-only image zoom, real bold
+  face, the blank-reply fixes for recycled and drained renderers, and heights measured
+  with the theme's fonts in every animation mode.
+
+### Upgrading from 2.x
+
+- `RenderStyle.notebook` is gone. Ship the look as your own skin and pass it with
+  `theme.with(style:)`.
+- `RenderStyle` is a struct: `init?(rawValue:)`, `rawValue`, `CaseIterable` and `switch`
+  over it are gone. Compare with `==` or read `name`. Creating one throws
+  `RenderStyleError`.
+- A `cellKey` must be unique per visible row; without one each view gets its own key
+  (identical replies no longer share a content-hash key).
+- Page classes are renamed `nb-page` / `nb-content` / `nb-stream-tail` →
+  `mdl-page` / `mdl-content` / `mdl-stream-tail`.
+- A skin script sets `window.MDLatexSkin = { apply, afterRender }` instead of
+  `MDLatexStyles[<name>] = …`.
+
+### Upgrading from 1.0.x
+
+1.0.x was the last release published in this repository before 3.1.0. Most call sites keep
+compiling: `MDLatex.render(markdown:theme:animation:width:onComplete:onChunkRendered:onImageTapped:)`
+still exists, and the new parameters (`cellKey`, `isStreamComplete`, `estimatedHeight`,
+`onHeightChange`) all have defaults. What changes:
+
+- **No network.** KaTeX, `auto-render`, `mhchem` and their fonts are bundled; 1.0.x loaded
+  them from a CDN. Nothing to configure, and the page's CSP now blocks every fetch.
+- **Default font.** `ThemeConfiguration.fontFamily` defaults to `PlusJakartaSans-Medium`
+  (shipped in the package) instead of `Arial`. Pass `fontFamily: "Arial"` to keep the old
+  look, or name any `.ttf` in your app bundle.
+- **Single newlines are line breaks** (see 3.1.0 above).
+- **Markdown is CommonMark plus pipe tables.** Strikethrough, task lists and GFM autolinks
+  were never supported, despite what the 1.0.x README said.
+- **`cellKey`.** In a list or chat, pass a stable, unique id per row (see [cellKey](#cellkey))
+  so a row that scrolls back keeps its WebView and height.
+- **New in 2.x/3.x, opt in when you need them:** `.token` streaming and `.words` reveal,
+  skins, `WebViewPool.shared.prewarm(count:)`, `MDLatex.releaseCachedRenderers()`, and the
+  height API.
+
+Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-**MDLatex** is available under the MIT license. See the [LICENSE](LICENSE) file for details.
+MDLatex is released under the MIT license — see [LICENSE](LICENSE).
 
----
+The bundled Plus Jakarta Sans font is licensed under the SIL Open Font License 1.1,
+© 2020 The Plus Jakarta Sans Project Authors — see
+[`Sources/MDLatex/Fonts/OFL.txt`](Sources/MDLatex/Fonts/OFL.txt).
 
 ## Acknowledgments
 
-This package is built on:
-- [Down](https://github.com/johnxnguyen/Down.git) for GitHub Flavored Markdown parsing with native table support.
-- [KaTeX](https://katex.org) for fast, high-quality LaTeX rendering.
-- Custom enhanced table processing engine for handling LaTeX expressions and Markdown formatting within table cells.
+- [Down](https://github.com/johnxnguyen/Down) for Markdown (cmark) parsing.
+- [KaTeX](https://katex.org) for fast, offline LaTeX rendering.
