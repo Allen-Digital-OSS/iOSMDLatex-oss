@@ -44,35 +44,51 @@ extension MarkdownLatexView {
         )
     }
     
+    /// Maximum injection attempts for a single chunk. A chunk whose JS
+    /// injection keeps failing (e.g. a transient WebView error) is skipped
+    /// after this many tries so the animation always makes forward progress
+    /// instead of re-scheduling the same chunk forever.
+    static let maxChunkAttempts = 3
+
     /// Process a single chunk, inject it, then schedule the next
     private func processChunk(
         at index: Int,
+        attempt: Int = 1,
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
     ) {
         guard index < markdownChunks.count else {
-            debugPrint("All chunks rendered.")
+            MDLatexLog.debug("All chunks rendered")
             completion()
             return
         }
-        
+
         let chunk = markdownChunks[index]
-        debugPrint("Rendering chunk \(index): \(chunk)")
-        
+        MDLatexLog.debug("Rendering chunk \(index) len=\(chunk.count) attempt=\(attempt)")
+
         // Convert chunk to final HTML, then inject
         DispatchQueue.main.async {
             self.appendChunkToWebView(self.viewModel.webViewRef, chunk) { success in
                 if success {
                     chunkCompletion(chunk, index)
-                    self.scheduleNext(
-                        index: index + 1,
+                    self.scheduleChunk(
+                        at: index + 1,
+                        chunkCompletion: chunkCompletion,
+                        completion: completion
+                    )
+                } else if attempt < Self.maxChunkAttempts {
+                    MDLatexLog.debug("Retrying chunk \(index) attempt=\(attempt + 1)")
+                    self.scheduleChunk(
+                        at: index,
+                        attempt: attempt + 1,
                         chunkCompletion: chunkCompletion,
                         completion: completion
                     )
                 } else {
-                    debugPrint("Retrying chunk \(index)")
-                    self.scheduleRetry(
-                        index: index,
+                    // Give up on this chunk and keep the stream moving.
+                    MDLatexLog.error("Chunk \(index) failed after \(Self.maxChunkAttempts) attempts; skipping")
+                    self.scheduleChunk(
+                        at: index + 1,
                         chunkCompletion: chunkCompletion,
                         completion: completion
                     )
@@ -80,34 +96,25 @@ extension MarkdownLatexView {
             }
         }
     }
-    
-    /// Wait chunkRenderingDuration, then process next chunk
-    private func scheduleNext(
-        index: Int,
+
+    /// Wait `chunkRenderingDuration`, then process `index` (retry or advance —
+    /// both paths share this one scheduler).
+    private func scheduleChunk(
+        at index: Int,
+        attempt: Int = 1,
         chunkCompletion: @escaping (String, Int) -> Void,
         completion: @escaping () -> Void
     ) {
-        scheduleAfterDelay {
-            self.processChunk(at: index, chunkCompletion: chunkCompletion, completion: completion)
-        }
-    }
-    
-    /// Retry the same chunk after delay
-    private func scheduleRetry(
-        index: Int,
-        chunkCompletion: @escaping (String, Int) -> Void,
-        completion: @escaping () -> Void
-    ) {
-        scheduleAfterDelay {
-            self.processChunk(at: index, chunkCompletion: chunkCompletion, completion: completion)
-        }
-    }
-    
-    private func scheduleAfterDelay(_ action: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + viewModel.animationConfig.chunkRenderingDuration,
-            execute: action
-        )
+            deadline: .now() + animationConfig.chunkRenderingDuration
+        ) {
+            self.processChunk(
+                at: index,
+                attempt: attempt,
+                chunkCompletion: chunkCompletion,
+                completion: completion
+            )
+        }
     }
     
     /// Convert a chunk -> final HTML, then append it to #content in the skeleton
@@ -121,13 +128,9 @@ extension MarkdownLatexView {
         let htmlChunk: String
         do {
             // Enable available Down options (basic cmark, no GFM tables yet)
-            htmlChunk = try down.toHTML([
-                .validateUTF8,
-                .smart,
-                .unsafe  // Allow raw HTML for custom table handling
-            ])
+            htmlChunk = try down.toHTML(MarkdownLatexParser.downOptions)
         } catch {
-            debugPrint("Failed to render Markdown chunk: \(error)")
+            MDLatexLog.error("Chunk markdown render failed: \(error)")
             completion(false)
             return
         }
@@ -144,7 +147,14 @@ extension MarkdownLatexView {
                 if (!content) throw new Error('Content element not found');
                 
                 const div = document.createElement('div');
-                div.innerHTML = `\(escapedHTML)`;
+                // Same XSS scrub as the template's other innerHTML sinks —
+                // chunk HTML is built from chat/LLM markdown via Down's
+                // raw-HTML passthrough, so strip handlers/dangerous tags
+                // before it touches the live DOM. `sanitizeHTML` is defined
+                // in the KaTeX skeleton; falls back to raw only if absent.
+                div.innerHTML = (typeof sanitizeHTML === 'function')
+                    ? sanitizeHTML(`\(escapedHTML)`)
+                    : `\(escapedHTML)`;
                 content.appendChild(div);
                 
                 renderMathInElement(div, {
@@ -154,8 +164,12 @@ extension MarkdownLatexView {
                     ],
                     throwOnError: false
                 });
-                
-                updateHeight();
+                // Same post-render hooks as every other content sink:
+                // skin grid snapping + image load/tap handlers.
+                if (typeof afterRender === 'function') afterRender(div);
+                if (typeof setupImageLoadHandlers === 'function') setupImageLoadHandlers();
+                // Each chunk is a render generation with one settled height.
+                scheduleSettledHeight(beginRender());
                 return true;
             } catch (error) {
                 console.error("Error appending chunk:", error);
@@ -166,127 +180,18 @@ extension MarkdownLatexView {
         
         webView.evaluateJavaScript(js) { result, error in
             if let error = error {
-                debugPrint("JavaScript Execution Error: \(error)")
+                MDLatexLog.error("JS execution failed: \(error)")
                 completion(false)
             } else {
                 completion(true)
             }
         }
     }
-    
-    /// Pre-process markdown tables and convert them to HTML since basic cmark doesn't support GFM tables
-    private func preprocessTablesInMarkdown(_ markdown: String) -> String {
-        let lines = markdown.components(separatedBy: .newlines)
-        var processedLines: [String] = []
-        var i = 0
-        
-        while i < lines.count {
-            let line = lines[i]
-            
-            // Check if this line looks like a table header (contains |)
-            if line.contains("|") && !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                // Look ahead to see if next line is a separator (contains | and -)
-                if i + 1 < lines.count {
-                    let nextLine = lines[i + 1]
-                    if nextLine.contains("|") && nextLine.contains("-") {
-                        // This looks like a markdown table, process it
-                        let (tableHTML, consumedLines) = convertMarkdownTableToHTML(startingAt: i, in: lines)
-                        processedLines.append(tableHTML)
-                        i += consumedLines
-                        continue
-                    }
-                }
-            }
-            
-            // Regular line, just add it
-            processedLines.append(line)
-            i += 1
-        }
-        
-        return processedLines.joined(separator: "\n")
-    }
-    
-    /// Process markdown content in a table cell
-    private func processTableCellMarkdown(_ cellContent: String) -> String {
-        // Skip processing if cell is empty or only contains whitespace
-        let trimmedContent = cellContent.trimmingCharacters(in: .whitespaces)
-        guard !trimmedContent.isEmpty else { return cellContent }
-        
-        // Use Down to process markdown in the cell content
-        let down = Down(markdownString: trimmedContent)
-        do {
-            let cellHTML = try down.toHTML([
-                .validateUTF8,
-                .smart,
-                .unsafe
-            ])
-            // Remove the wrapping <p> tags that Down adds for inline content
-            let cleanHTML = cellHTML
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "^<p>", with: "", options: .regularExpression)
-                .replacingOccurrences(of: "</p>$", with: "", options: .regularExpression)
-            return cleanHTML
-        } catch {
-            // If markdown processing fails, return original content
-            return cellContent
-        }
-    }
-    
-    /// Convert a markdown table to HTML table
-    private func convertMarkdownTableToHTML(startingAt startIndex: Int, in lines: [String]) -> (html: String, consumedLines: Int) {
-        var tableRows: [String] = []
-        var i = startIndex
-        
-        // Process header
-        if i < lines.count {
-            let headerLine = lines[i]
-            let headerCells = headerLine.components(separatedBy: "|")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            
-            if !headerCells.isEmpty {
-                let headerHTML = headerCells.map { "<th>\(processTableCellMarkdown($0))</th>" }.joined()
-                tableRows.append("<tr>\(headerHTML)</tr>")
-                i += 1
-            }
-        }
-        
-        // Skip separator line (if exists)
-        if i < lines.count && lines[i].contains("-") && lines[i].contains("|") {
-            i += 1
-        }
-        
-        // Process data rows
-        while i < lines.count {
-            let line = lines[i]
-            if line.contains("|") && !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                let dataCells = line.components(separatedBy: "|")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                
-                if !dataCells.isEmpty {
-                    let dataHTML = dataCells.map { "<td>\(processTableCellMarkdown($0))</td>" }.joined()
-                    tableRows.append("<tr>\(dataHTML)</tr>")
-                    i += 1
-                } else {
-                    break
-                }
-            } else {
-                break
-            }
-        }
-        
-        let tableHTML = """
-        <table>
-        <thead>
-        \(tableRows.first ?? "")
-        </thead>
-        <tbody>
-        \(tableRows.dropFirst().joined(separator: "\n"))
-        </tbody>
-        </table>
-        """
-        
-        return (tableHTML, i - startIndex)
-    }
+
+    // Table preprocessing (`preprocessTablesInMarkdown` and helpers) lives
+    // on the one-shot extension in `MarkdownLatexView+WithoutAnimation.swift`
+    // as `internal`, shared by every render path — this chunk path, the
+    // one-shot path, and `.token` streaming promote. The previously
+    // duplicated private copies here were removed to keep a single source
+    // of truth.
 }

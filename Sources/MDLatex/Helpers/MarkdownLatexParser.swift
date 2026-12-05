@@ -3,15 +3,25 @@
 //  MDLatex
 //
 //  Created by Kumar Shubham on 23/12/24.
-//  Enhanced by <Your Name Here>
 //
 
 import Foundation
+import Down
 
 /// A utility for extracting LaTeX expressions from Markdown,
 /// temporarily replacing them with placeholders,
 /// and then restoring them back into HTML content.
 struct MarkdownLatexParser {
+
+    /// Options for every Markdown → HTML conversion (cmark via Down).
+    ///
+    /// `.hardBreaks`: a single newline inside a paragraph becomes `<br />`.
+    /// CommonMark would join it with a space, so replies that put one item
+    /// per line without blank lines between them (e.g. MCQ options
+    /// `> A. …\n> B. …`) ran together on one line. Web renderers commonly do
+    /// the same (`markdown.replace(/\n/g, "  \n")`).
+    /// `.unsafe` keeps the raw HTML the table preprocessor emits.
+    static let downOptions: DownOptions = [.validateUTF8, .smart, .unsafe, .hardBreaks]
     
     /// Regex that captures both inline math (\\(...)\\) and display math (\\[ ... \\]).
     /// - Inline pattern: `\\( ... \\)`
@@ -68,19 +78,28 @@ struct MarkdownLatexParser {
     /// - Returns: The final string with the placeholders replaced by the original LaTeX.
     static func restoreLatexSegments(into html: String, latexSegments: [String]) -> String {
         var result = html
-        
+
         for (index, segment) in latexSegments.enumerated() {
             let originalPlaceholder = "<<<LATEX_\(index)>>>"
             let escapedPlaceholder = originalPlaceholder
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
-            
+
+            // Display math renders as a block, so a hard break right next to it
+            // only adds an empty line below (or above) the equation.
+            if segment.hasPrefix("\\[") {
+                for placeholder in [escapedPlaceholder, originalPlaceholder] {
+                    result = result.replacingOccurrences(of: placeholder + "<br />", with: placeholder)
+                    result = result.replacingOccurrences(of: "<br />\n" + placeholder, with: "\n" + placeholder)
+                }
+            }
+
             // Try to replace both the original and escaped versions of the placeholder
             // This handles cases where placeholders are in HTML content (like table cells)
             result = result.replacingOccurrences(of: escapedPlaceholder, with: segment)
             result = result.replacingOccurrences(of: originalPlaceholder, with: segment)
         }
-        
+
         return result
     }
 }

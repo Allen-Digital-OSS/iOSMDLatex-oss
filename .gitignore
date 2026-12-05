@@ -64,8 +64,12 @@ fastlane/test_output
 # macOS
 .DS_Store
 
-# SwiftPM
+# Xcode / SwiftPM local state
 .swiftpm/
+build/
+*.xcresult
+
+# This is a library — consumers resolve their own dependency graph.
 Package.resolved
 
 # Editor / tooling

@@ -1,5 +1,5 @@
 // swift-tools-version: 5.7
-// MDLatex v2.0.1 - Enhanced table support for LaTeX and Markdown
+// MDLatex v3.1.0 - Inline math on the text baseline, single newlines as line breaks
 import PackageDescription
 
 let package = Package(
@@ -22,12 +22,15 @@ let package = Package(
             name: "MDLatex",
             dependencies: ["Down"],
             resources: [
-                .process("Resources") // Include HTML templates or other assets
+                .process("Resources"), // Include HTML templates or other assets
+                .copy("KatexAssets"),
+                .copy("Fonts")  // Default-theme face: Plus Jakarta Sans Medium (OFL)
             ]
         ),
         .testTarget(
             name: "MDLatexTests",
-            dependencies: ["MDLatex"]
+            dependencies: ["MDLatex"],
+            resources: [.process("Fixtures")] // a sample skin, and Plus Jakarta Sans faces (OFL) for the font tests
         ),
     ]
 )
