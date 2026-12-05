@@ -1,0 +1,54 @@
+name: Bug report
+description: Something renders wrong, crashes, leaks or misbehaves.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. For a security problem, do **not** open an issue — see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: MDLatex version
+      placeholder: "3.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: iOS version, device or simulator, Xcode version
+      placeholder: "iOS 18.4, iPhone 15 simulator, Xcode 16.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Animation mode
+      options:
+        - none (AnimationConfiguration())
+        - .chunk
+        - .token
+        - .words
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Markdown / LaTeX input
+      description: The smallest input that reproduces the problem. It is rendered as code, so paste it as-is.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: How you call MDLatex
+      description: The `MDLatex.render(...)` call, theme and skin, if any.
+      render: swift
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+      description: Screenshots or a screen recording help a lot for rendering problems.
+    validations:
+      required: true

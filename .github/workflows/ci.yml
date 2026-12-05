@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -12,18 +15,31 @@ concurrency:
 jobs:
   test:
     name: xcodebuild test (iOS Simulator)
-    runs-on: macos-14
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: List available simulators
-        run: xcrun simctl list devices available
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          # The runner image's simulator list changes over time, so take the
+          # first available iPhone instead of hard-coding a device name.
+          udid=$(xcrun simctl list devices available -j \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for rt,devs in sorted(d.items(), reverse=True) if "iOS" in rt for x in devs if x["name"].startswith("iPhone")))')
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+          xcrun simctl list devices available | grep "$udid"
 
       - name: Test
         run: |
           xcodebuild \
             -scheme MDLatex \
-            -destination 'platform=iOS Simulator,name=iPhone 15' \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -skipPackagePluginValidation \
             -resultBundlePath TestResults.xcresult \
             test
@@ -38,12 +54,20 @@ jobs:
 
   lint:
     name: SwiftLint
-    runs-on: macos-14
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      SWIFTLINT_VERSION: 0.63.2
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install SwiftLint
-        run: brew install swiftlint
+      - name: Install SwiftLint ${{ env.SWIFTLINT_VERSION }}
+        run: |
+          # Pinned so a new SwiftLint release cannot turn `--strict` red on its own.
+          curl -fsSL -o swiftlint.zip \
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
+          unzip -q swiftlint.zip -d "$RUNNER_TEMP/swiftlint"
+          echo "$RUNNER_TEMP/swiftlint" >> "$GITHUB_PATH"
 
       - name: Lint
         run: swiftlint lint --strict

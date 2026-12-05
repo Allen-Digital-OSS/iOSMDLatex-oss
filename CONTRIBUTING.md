@@ -88,6 +88,6 @@ consumers pin against.
 - **Major** — a breaking public API change.
 
 Release flow: land the PR, move the `## [Unreleased]` section of
-`CHANGELOG.md` under the new version with a date, bump the version comment in
-`Package.swift` and the version in the README, then tag the merge commit and
-push the tag.
+`CHANGELOG.md` under the new version with a date (and add its compare link at the
+bottom), bump the version in the README's install snippet, then tag the merge commit
+`vX.Y.Z`, push the tag, and create a GitHub release from the changelog section.
