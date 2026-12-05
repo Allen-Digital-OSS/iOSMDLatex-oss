@@ -7,9 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Note on versions in this repository
 
-This public repository published 1.0.0–1.0.3 and then 3.1.0. The 2.x and 3.0.0 entries
-below are the intermediate releases, kept for the record; they were not tagged here.
-The `v2.2.0` tag in this repository points at 1.0.x code. Pin 3.1.0 or later.
+This repository published 1.0.0–1.0.3 and then 3.2.0. The 1.0.5–3.1.0 entries are
+releases of the upstream package between those two, kept for the record; they were
+not tagged here. The `v2.2.0` tag in this repository points at 1.0.x code. Pin 3.2.0
+or later.
+
+## [Unreleased]
+
+## [3.2.0] - Unreleased
+
+Source compatible with 3.1.0. Rendered content is treated as untrusted
+throughout; see SECURITY.md.
+
+### Added
+- `ThemeConfiguration(allowsRemoteImages:)`, default `true`. `false` drops
+  `https:` from the page's `img-src`, so a reply can't load remote images or
+  CSS `url()`s (no read receipts, no data in image URLs).
+- `ThemeConfiguration` and `AnimationConfiguration` are `Sendable` (a
+  `static let` theme compiles under Swift 6); `AnimationConfiguration` and
+  `AnimationMode` are `Hashable`.
+- `PrivacyInfo.xcprivacy`: no tracking, no data collected, no
+  required-reason APIs.
+
+### Changed
+- `MDLatex.render(width:)` is `CGFloat?`, default `nil` (the screen width,
+  as before). A non-finite or non-positive width falls back to it. Passing a
+  `CGFloat` still compiles.
+- `onImageTapped` only receives `https:` and `data:image/` URLs.
+- The sanitizer also removes `id`, `name` and `form` attributes, form
+  controls (`input`, `button`, `textarea`, `select`, `option`, `dialog`),
+  SVG animation elements and `foreignObject`, and `style` attributes with
+  `position: fixed`/`sticky`.
+- KaTeX runs with `maxSize: 100` (em) and `maxExpand: 1000`; reported
+  heights are capped at 100,000 pt.
+- WebViews have `allowsLinkPreview = false`.
+
+### Fixed
+- `\(0<x<1\)` lost the formula and the rest of its paragraph: restored
+  LaTeX is now HTML-escaped. Math inside a code span stays text.
+- Text could forge a LaTeX placeholder (`<<<LATEX_0>>>`); placeholders now
+  carry a random per-render token.
+- An unclosed `\[` followed by a long run of whitespace hung the main
+  thread (the pattern backtracked cubically). The match is now linear.
+- The navigation policy allowed every `.other` load, so a `<meta refresh>`
+  or a script-set `location` (with the sanitizer bypassed) could move the
+  page. Only the skeleton's own URL and the pool's `about:blank` load.
+- `<img name="getElementById">` replaced `document.getElementById`, and an
+  `id="stream-tail"` in a reply shadowed the page's own element: renders
+  then threw or the reply came out empty.
+- The sanitizer could be disabled by the markup it was cleaning:
+  `<img name="createTreeWalker">` (or a form's named controls) shadowed the
+  methods it called on its own parsed document, so it threw. It now calls
+  the DOM prototypes' methods directly, and fails closed (renders nothing)
+  if it throws.
+- The link-blocking navigation delegate is exposed by selector, so it keeps
+  being called if its Swift signature drifts from the SDK's under Swift 6.
+- `width: .infinity` (or NaN) crashed (`Int(_:)` on a non-finite value).
+- A WebView the full pool refused could be deallocated on a background
+  queue; it is now released on the main thread.
+- Display P3 colours produced invalid CSS hex (`#12C…`); channels are
+  clamped.
+- The one-pass and `.chunk` modes ignored a new `markdown` for the same row
+  (an edited or regenerated message). Both now re-render and complete again.
+- `.token`: when the last token and `isStreamComplete` arrived in one
+  update, the stream was finalised with the previous text (SwiftUI runs an
+  `onChange` action from the previous body), so the last token was lost and
+  `onComplete` got the shorter text.
+- Scrolling a `.chunk` reply back in appended every block again, and a
+  `.words` reply replayed its reveal and completed again.
+- Streaming: a token that ended inside a grapheme (a combining mark, a
+  Devanagari vowel sign, half a flag or ZWJ emoji) forced a full reset and
+  re-render; a delta that closed one fence and opened another committed the
+  second one unclosed; and every closed inline formula ended its paragraph.
+- A fontFamily containing `\` or a newline could break out of its CSS
+  string.
+- The `.chunk` path no longer injects unsanitized HTML when the template's
+  sanitizer is missing.
 
 ## [3.1.0] - 2026-12-05
 
@@ -366,7 +439,38 @@ The `v2.2.0` tag in this repository points at 1.0.x code. Pin 3.1.0 or later.
 ### Changed
 - Switched the Markdown parser to Ink.
 
-## [1.0.5] - 2025-07-31
+## [1.0.5] - 2025-07-31 (upstream only)
 
-- Initial published line of the renderer: Markdown + LaTeX in a `WKWebView`
-  with a bundled KaTeX (no network access), theming, and cursor support.
+- Initial line of the renderer: Markdown + LaTeX in a `WKWebView`, with KaTeX
+  loaded from the jsDelivr CDN, theming, and cursor support.
+
+## [1.0.3] - 2026-02-17
+
+### Removed
+- Pre-commit and secret-scanning hook configuration that consumers do not need.
+  No library change.
+
+## [1.0.2] - 2026-02-17
+
+### Changed
+- README: installation version. No library change.
+
+## [1.0.1] - 2026-02-12
+
+### Changed
+- README: feature list and usage examples. No library change.
+
+## [1.0.0] - 2026-02-12
+
+### Added
+- First public release: `MDLatex.render(markdown:theme:animation:width:onComplete:onChunkRendered:onImageTapped:)`,
+  Markdown (Down / cmark) with `\(…\)` / `\[…\]` LaTeX rendered by KaTeX in a
+  `WKWebView` (KaTeX loaded from the jsDelivr CDN), `ThemeConfiguration`,
+  chunk animation, pipe tables and image tap callbacks.
+
+[Unreleased]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/compare/v1.0.3...v3.2.0
+[1.0.3]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/Allen-Digital-OSS/iOSMDLatex-oss/releases/tag/v1.0.0

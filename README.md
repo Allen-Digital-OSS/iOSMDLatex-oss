@@ -30,12 +30,13 @@ example as a ruled notebook page, with its own CSS and script.
 - WebView pool, prewarming, LRU view-model cache, and automatic drain on memory warnings.
 - Stable row heights: one settled height report per render, a measured-height cache, and
   `estimatedHeight` / `onHeightChange` so your app can persist heights.
-- Defense in depth: per-load CSP nonce plus a DOM sanitizer on every `innerHTML` sink.
+- Defense in depth for untrusted replies: a CSP nonce, a DOM sanitizer on every `innerHTML`
+  sink, a navigation lock and KaTeX size limits.
 
 ## Requirements
 
 - iOS 14.0+ (UIKit/WebKit — this package is **iOS-only**; it does not build for macOS)
-- Swift 5.7 / Xcode 14+
+- Swift 5.7+ (swift-tools 5.7); tested with Xcode 16 and later
 - One dependency: [Down](https://github.com/johnxnguyen/Down) 0.11+ (cmark)
 
 ## Installation
@@ -43,7 +44,7 @@ example as a ruled notebook page, with its own CSS and script.
 Swift Package Manager — add to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Allen-Digital-OSS/iOSMDLatex-oss", from: "3.1.0")
+.package(url: "https://github.com/Allen-Digital-OSS/iOSMDLatex-oss", from: "3.2.0")
 ```
 
 and to your target:
@@ -56,11 +57,12 @@ The package identity comes from the repository URL, so the `package:` label is
 `iOSMDLatex-oss`; the module you `import` is `MDLatex`.
 
 Or in Xcode: **File > Add Package Dependencies**, enter
-`https://github.com/Allen-Digital-OSS/iOSMDLatex-oss`, pick 3.1.0 or later and add the
+`https://github.com/Allen-Digital-OSS/iOSMDLatex-oss`, pick 3.2.0 or later and add the
 `MDLatex` library to your app target.
 
-> **Pin 3.1.0 or later.** The `v2.2.0` tag in this repository points at 1.0.x code, not at
-> 2.2.0. Versions 2.x were never published here; 3.1.0 is the first release after 1.0.x.
+> **Pin 3.2.0 or later.** The `v2.2.0` tag in this repository points at 1.0.x code, not at
+> 2.2.0. Versions 2.x and 3.1.0 were never published here; 3.2.0 is the first release after
+> 1.0.x.
 
 ## Quick start
 
@@ -105,7 +107,7 @@ is an explicit opt-in; `.chunk` and `.words` honour `isEnabled`.
 | --- | --- | --- |
 | `.chunk` (default) | You have the full text and want cheap block-by-block reveal. Splits on `\n\n` and injects one block per tick. | `chunkRenderingDuration` (seconds per block) |
 | `.token` | You are appending model output as it arrives. Each new prefix delivers a delta into a plaintext tail, promoted into parsed Markdown at paragraph / fence / math boundaries. | — |
-| `.words` | The reply is already complete and you want an Android-style typewriter. The whole text is parsed and KaTeX-rendered once, then words fade in on a CSS delay ladder — math, code, and tables are never fragmented. | `msPerWord` (default 40) |
+| `.words` | The reply is already complete and you want a typewriter reveal. The whole text is parsed and KaTeX-rendered once, then words fade in on a CSS delay ladder — math, code, and tables are never fragmented. | `msPerWord` (default 40) |
 
 ```swift
 MDLatex.render(
@@ -146,13 +148,14 @@ markdown you already own rather than the payload, unless you specifically need t
 
 | Mode | `onComplete` receives |
 | --- | --- |
-| Animations disabled | The final rendered HTML string (or the cached HTML on a repeat render) |
+| Animations disabled | The rendered HTML, **before sanitizing** (or the cached HTML on a repeat render). Don't put it into another web view as is. |
 | `.chunk` | An empty string, after the last chunk is injected |
 | `.token` | The complete markdown source, once on `isStreamComplete` |
 | `.words` | An empty string, after the last word's fade ends |
 
 `onChunkRendered(chunk, index)` fires **only** in animated `.chunk` mode. `onImageTapped`
-works in every mode.
+works in every mode and only receives `https:` and `data:image/` URLs, so it is safe to
+open what it gives you.
 
 These are parameters of `MDLatex.render(...)`, not view modifiers — there is no public
 `.onComplete { }` / `.onChunkRendered { }` chained onto the returned view.
@@ -192,9 +195,17 @@ ThemeConfiguration(
     fontSize: 16,                 // px in the WebView
     fontFamily: "PlusJakartaSans-Medium", // default; ships with the library
     userInteractionEnabled: true,
-    style: .standard
+    style: .standard,
+    allowsRemoteImages: true      // false: only data: images and your skin's files
 )
 ```
+
+`width` defaults to the screen width. Pass your container's width when the content doesn't
+span the screen (iPad split view, Stage Manager, padded rows).
+
+Rendered content is often untrusted, and a remote image is a request to a server the
+content chose: it tells that server the reply was shown, and its URL can carry text out of
+the reply. Set `allowsRemoteImages: false` to refuse every remote image and CSS `url()`.
 
 `fontFamily` resolves to a real `@font-face`: MDLatex looks for `<fontFamily>.ttf` in its
 own bundle first (`Sources/MDLatex/Fonts/`, which holds the default theme's
@@ -322,16 +333,24 @@ Chat and model output is untrusted, so the render path is hardened twice:
 
 - **CSP.** The skeleton ships a `Content-Security-Policy` meta with `default-src 'none'`,
   `connect-src 'none'`, `base-uri 'none'`, `object-src 'none'`, and `script-src` limited
-  to a fresh, per-load, CSPRNG-generated nonce. Only the template's own script tags (and a
+  to a CSPRNG-generated nonce, fresh for each assembled skeleton. Only the template's own script tags (and a
   skin's script) carry the nonce, so injected inline handlers and `javascript:` URLs cannot
   execute. Images are allowed over `https:`, `data:`, `blob:` and `mdl-resource:`; fonts
   from the bundle (`file:`), `mdl-resource:` and `data:`; everything else is denied.
 - **Sanitizer.** Every string that reaches an `innerHTML` sink is first parsed in an inert
   `DOMParser` document, stripped of dangerous elements (`script`, `iframe`, `style`,
-  `object`, …), of all `on*` attributes, and of `javascript:` / `vbscript:` /
-  `data:text/html` URLs. Only `language-*` classes survive (the fenced-code language), so
+  `object`, `meta`, `base`, form controls, SVG animation, …), of all `on*`, `id` and
+  `name` attributes (no DOM clobbering), of `position: fixed` styles, and of
+  `javascript:` / `vbscript:` / `data:text/html` URLs. Only `language-*` classes survive (the fenced-code language), so
   reply HTML can't borrow a skin's look. LaTeX is plain text at that point and
   round-trips untouched.
+- **No navigation.** Only the skeleton's own load (and the pool's `about:blank`) may
+  navigate the page: links, `<meta refresh>` and script-set locations are cancelled, and
+  link previews are off.
+- **Limits.** KaTeX runs with `trust: false`, `maxSize: 100` (em) and `maxExpand: 1000`,
+  and reported heights are capped at 100,000 pt, so one reply can't produce a page
+  millions of pixels tall.
+- **Remote images** load over `https:` unless `allowsRemoteImages` is `false`.
 - **No CDN.** KaTeX and its fonts are loaded from the package bundle over the
   `loadHTMLString` base URL; a skin's CSS and script are inlined and its fonts and images
   come from your bundle over `mdl-resource:`.
@@ -406,6 +425,19 @@ Lint with SwiftLint against the repository's `.swiftlint.yml`:
 swiftlint --strict
 ```
 
+## What's new in 3.2.0
+
+- **Hardened for untrusted content.** Stricter sanitizer (no DOM clobbering, no form
+  controls or SVG animation), a navigation policy that only allows the renderer's own
+  loads, KaTeX size limits, a height cap, and `allowsRemoteImages` to turn off remote
+  images. `onImageTapped` only delivers `https:` and `data:image/` URLs.
+- **Correctness.** `\(0<x<1\)` renders; edited messages re-render in every mode; `.chunk`
+  and `.words` replies don't replay when scrolled back; streaming copes with tokens that
+  split a character and no longer breaks the paragraph after each formula.
+- **Swift 6.** `ThemeConfiguration` and `AnimationConfiguration` are `Sendable`.
+- **Source compatible** with 3.1.0. `width` is now optional (still defaults to the screen
+  width).
+
 ## What's new in 3.1.0
 
 - **Inline math sits on the line.** Inline formulas no longer float above the surrounding
@@ -444,7 +476,7 @@ swiftlint --strict
 
 ### Upgrading from 1.0.x
 
-1.0.x was the last release published in this repository before 3.1.0. Most call sites keep
+1.0.x was the last release published in this repository before 3.2.0. Most call sites keep
 compiling: `MDLatex.render(markdown:theme:animation:width:onComplete:onChunkRendered:onImageTapped:)`
 still exists, and the new parameters (`cellKey`, `isStreamComplete`, `estimatedHeight`,
 `onHeightChange`) all have defaults. What changes:
