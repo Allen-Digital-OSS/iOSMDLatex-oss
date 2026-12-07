@@ -57,7 +57,7 @@ final class SecurityTests: XCTestCase {
             }
             done.fulfill()
         }
-        wait(for: [done], timeout: 20)
+        wait(for: [done], timeout: webKitTimeout)
         return result
     }
 

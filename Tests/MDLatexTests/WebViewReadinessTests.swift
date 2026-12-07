@@ -50,7 +50,7 @@ final class WebViewReadinessTests: XCTestCase {
             value = result as? String
             done = true
         }
-        spin(timeout: 10) { done }
+        spin { done }
         return value
     }
 

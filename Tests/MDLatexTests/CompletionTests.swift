@@ -53,7 +53,7 @@ final class CompletionTests: XCTestCase {
     func testARevealCompletesExactlyOnce() {
         let (webView, recorder) = makePage()
         _ = callAsync("renderWithWordReveal('<p>one two three four</p>', 5);", in: webView)
-        XCTAssertTrue(spin(timeout: 10) { recorder.completions > 0 })
+        XCTAssertTrue(spin { recorder.completions > 0 })
         // Past the fallback timer too (4 words × 5 ms + 600 ms).
         pause(1.5)
         XCTAssertEqual(recorder.completions, 1)
@@ -65,7 +65,7 @@ final class CompletionTests: XCTestCase {
         wrapAndRevealWords = function() { throw new Error('boom'); };
         renderWithWordReveal('<p>one two three</p>', 5);
         """, in: webView)
-        XCTAssertTrue(spin(timeout: 10) { recorder.completions == 1 && recorder.settledHeights == 1 },
+        XCTAssertTrue(spin { recorder.completions == 1 && recorder.settledHeights == 1 },
                       "completions=\(recorder.completions) settled=\(recorder.settledHeights)")
         XCTAssertEqual(callAsync("return document.getElementById('content').style.opacity;", in: webView) as? String, "1")
         pause(1.0)

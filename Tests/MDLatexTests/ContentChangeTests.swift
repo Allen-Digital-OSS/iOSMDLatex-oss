@@ -66,7 +66,7 @@ final class ContentChangeTests: XCTestCase {
 
     @MainActor
     @discardableResult
-    private func spin(_ window: UIWindow, timeout: TimeInterval = 30, until condition: () -> Bool) -> Bool {
+    private func spin(_ window: UIWindow, timeout: TimeInterval = webKitTimeout, until condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             window.layoutIfNeeded()
@@ -97,7 +97,7 @@ final class ContentChangeTests: XCTestCase {
             result = value as? String
             done.fulfill()
         }
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: webKitTimeout)
         return result
     }
 
@@ -113,7 +113,7 @@ final class ContentChangeTests: XCTestCase {
             result = value as? [String]
             done.fulfill()
         }
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: webKitTimeout)
         return result
     }
 
@@ -126,12 +126,12 @@ final class ContentChangeTests: XCTestCase {
         defer { window.isHidden = true }
         XCTAssertTrue(spin(window) { paragraphs(in: window) == ["Alpha"] }, "first render")
 
-        XCTAssertTrue(spin(window, timeout: 5) { row.completions.count == 1 })
+        XCTAssertTrue(spin(window) { row.completions.count == 1 })
 
         row.text = "Beta"
-        XCTAssertTrue(spin(window, timeout: 10) { paragraphs(in: window) == ["Beta"] },
+        XCTAssertTrue(spin(window) { paragraphs(in: window) == ["Beta"] },
                       "got \(String(describing: paragraphs(in: window)))")
-        XCTAssertTrue(spin(window, timeout: 5) { row.completions.count == 2 }, "the edit completes too")
+        XCTAssertTrue(spin(window) { row.completions.count == 2 }, "the edit completes too")
         XCTAssertTrue(row.completions.last?.contains("Beta") == true, "\(row.completions)")
     }
 
@@ -144,7 +144,7 @@ final class ContentChangeTests: XCTestCase {
         XCTAssertTrue(spin(window) { paragraphs(in: window) == ["One", "Two"] }, "first render")
 
         row.text = "Three\n\nFour\n\nFive"
-        XCTAssertTrue(spin(window, timeout: 10) { paragraphs(in: window) == ["Three", "Four", "Five"] },
+        XCTAssertTrue(spin(window) { paragraphs(in: window) == ["Three", "Four", "Five"] },
                       "got \(String(describing: paragraphs(in: window)))")
     }
 
@@ -159,8 +159,8 @@ final class ContentChangeTests: XCTestCase {
 
         row.text = "Hello world, done."
         row.isComplete = true
-        XCTAssertTrue(spin(window, timeout: 10) { row.completions == ["Hello world, done."] }, "\(row.completions)")
-        XCTAssertTrue(spin(window, timeout: 5) { paragraphs(in: window) == ["Hello world, done."] },
+        XCTAssertTrue(spin(window) { row.completions == ["Hello world, done."] }, "\(row.completions)")
+        XCTAssertTrue(spin(window) { paragraphs(in: window) == ["Hello world, done."] },
                       "got \(String(describing: paragraphs(in: window)))")
     }
 
@@ -175,9 +175,9 @@ final class ContentChangeTests: XCTestCase {
         XCTAssertTrue(spin(window) { paragraphs(in: window) == ["One", "Two"] }, "first render")
 
         row.isVisible = false
-        XCTAssertTrue(spin(window, timeout: 10) { webView(in: window) == nil }, "the row goes away")
+        XCTAssertTrue(spin(window) { webView(in: window) == nil }, "the row goes away")
         row.isVisible = true
-        XCTAssertTrue(spin(window, timeout: 10) { webView(in: window) != nil }, "the row comes back")
+        XCTAssertTrue(spin(window) { webView(in: window) != nil }, "the row comes back")
         spin(window, timeout: 1.0) { false } // a replay would append within a few ticks
 
         XCTAssertEqual(paragraphs(in: window), ["One", "Two"])

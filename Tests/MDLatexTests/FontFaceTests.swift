@@ -193,7 +193,7 @@ final class FontFaceTests: XCTestCase {
         let finished = expectation(description: "skeleton didFinish")
         spy.onFinish = { finished.fulfill() }
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
-        wait(for: [finished], timeout: 30)
+        wait(for: [finished], timeout: webKitTimeout)
 
         let measured = expectation(description: "fonts ready")
         var statuses: String?
@@ -207,7 +207,7 @@ final class FontFaceTests: XCTestCase {
             statuses = try? result.get() as? String
             measured.fulfill()
         }
-        wait(for: [measured], timeout: 10)
+        wait(for: [measured], timeout: webKitTimeout)
         XCTAssertEqual(statuses, "loaded,loaded", "both faces load over mdl-resource: before a height is measured")
         webView.navigationDelegate = nil
     }

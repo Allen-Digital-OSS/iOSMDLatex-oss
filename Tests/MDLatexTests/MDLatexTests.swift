@@ -537,7 +537,7 @@ final class MDLatexTests: XCTestCase {
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
         // The first web view in a run pays WebKit's cold process launch,
         // which can pass 15s on a loaded simulator.
-        wait(for: [finished], timeout: 30)
+        wait(for: [finished], timeout: webKitTimeout)
         return webView
     }
 
@@ -555,7 +555,7 @@ final class MDLatexTests: XCTestCase {
             verdict = (result as? String) ?? "evaluateJavaScript failed: \(String(describing: error))"
             evaluated.fulfill()
         }
-        wait(for: [evaluated], timeout: 10)
+        wait(for: [evaluated], timeout: webKitTimeout)
         return verdict
     }
 

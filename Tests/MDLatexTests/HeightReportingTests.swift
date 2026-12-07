@@ -49,7 +49,7 @@ final class HeightReportingTests: XCTestCase {
         XCTAssertTrue(recorder.reports.isEmpty, "the empty skeleton reports nothing: \(recorder.reports)")
 
         run(#"renderAllContent(String.raw`<p>Hello \(x^2 + y^2\)</p><p>\[ \frac{a}{b} \]</p><p>World</p>`);"#, in: webView)
-        XCTAssertTrue(spin(timeout: 5) { !recorder.reports.isEmpty })
+        XCTAssertTrue(spin { !recorder.reports.isEmpty })
         pause(1.0)
         XCTAssertEqual(recorder.reports.count, 1, "exactly one report for the render: \(recorder.reports)")
         XCTAssertEqual(recorder.reports.first?.settled, true)
@@ -57,7 +57,7 @@ final class HeightReportingTests: XCTestCase {
         XCTAssertGreaterThan(recorder.reports.first?.height ?? 0, 0)
 
         run("renderAllContent('<p>Second render</p>');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { recorder.reports.count >= 2 })
+        XCTAssertTrue(spin { recorder.reports.count >= 2 })
         pause(1.0)
         XCTAssertEqual(recorder.reports.count, 2, "\(recorder.reports)")
         XCTAssertEqual(recorder.reports.last?.settled, true)
@@ -69,7 +69,7 @@ final class HeightReportingTests: XCTestCase {
     func testSupersededRenderDoesNotReport() {
         let (webView, recorder) = makePage()
         run("renderAllContent('<p>a</p>'); renderAllContent('<p>b</p>'); renderAllContent('<p>c</p>');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { !recorder.reports.isEmpty })
+        XCTAssertTrue(spin { !recorder.reports.isEmpty })
         pause(1.0)
         XCTAssertEqual(recorder.reports.map(\.generation), [3], "\(recorder.reports)")
     }
@@ -80,7 +80,7 @@ final class HeightReportingTests: XCTestCase {
     func testLaterChangesAreCoalesced() throws {
         let (webView, recorder) = makePage()
         run("renderAllContent('<p>Short</p>');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { recorder.reports.count == 1 })
+        XCTAssertTrue(spin { recorder.reports.count == 1 })
         let settled = try XCTUnwrap(recorder.reports.first).height
 
         run("""
@@ -89,7 +89,7 @@ final class HeightReportingTests: XCTestCase {
         document.getElementById('content').appendChild(block);
         for (let i = 0; i < 5; i++) updateHeight();
         """, in: webView)
-        XCTAssertTrue(spin(timeout: 5) { recorder.reports.count >= 2 })
+        XCTAssertTrue(spin { recorder.reports.count >= 2 })
         pause(0.8)
         XCTAssertEqual(recorder.reports.count, 2, "one coalesced post: \(recorder.reports)")
         let change = try XCTUnwrap(recorder.reports.dropFirst().first)
@@ -107,7 +107,7 @@ final class HeightReportingTests: XCTestCase {
         let (webView, recorder) = makePage()
         let words = (1...60).map { "word\($0)" }.joined(separator: " ")
         run("renderWithWordReveal('<p>\(words)</p><p>\(words)</p>', 5);", in: webView)
-        XCTAssertTrue(spin(timeout: 10) { recorder.reports.contains { $0.settled } })
+        XCTAssertTrue(spin { recorder.reports.contains { $0.settled } })
         pause(1.0)
         let settled = recorder.reports.filter(\.settled)
         XCTAssertEqual(settled.count, 1, "\(recorder.reports)")
@@ -127,7 +127,7 @@ final class HeightReportingTests: XCTestCase {
         XCTAssertFalse(recorder.reports.contains { $0.settled }, "the reveal is still running: \(recorder.reports)")
 
         run("renderAllContent('<p>The whole reply</p>');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { recorder.reports.contains { $0.settled && $0.generation == 2 } },
+        XCTAssertTrue(spin { recorder.reports.contains { $0.settled && $0.generation == 2 } },
                       "\(recorder.reports)")
         XCTAssertEqual(callAsync("return document.getElementById('content').style.opacity;", in: webView) as? String, "1")
     }
@@ -139,7 +139,7 @@ final class HeightReportingTests: XCTestCase {
         let (webView, recorder) = makePage()
         run("renderWithWordReveal('<p>one two three</p>', 1000); renderAllContent('<p>The whole reply</p>');",
             in: webView)
-        XCTAssertTrue(spin(timeout: 5) { recorder.reports.contains { $0.settled && $0.generation == 2 } },
+        XCTAssertTrue(spin { recorder.reports.contains { $0.settled && $0.generation == 2 } },
                       "\(recorder.reports)")
         XCTAssertEqual(callAsync("return document.getElementById('content').style.opacity;", in: webView) as? String, "1")
     }
@@ -149,10 +149,10 @@ final class HeightReportingTests: XCTestCase {
     func testStreamedTokensReportGrowth() {
         let (webView, recorder) = makePage()
         run("appendStreamToken('first line');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { !recorder.reports.isEmpty })
+        XCTAssertTrue(spin { !recorder.reports.isEmpty })
         let before = recorder.reports.last?.height ?? 0
         run("appendStreamToken('\\n\\nmore\\n\\nand more\\n\\nand more');", in: webView)
-        XCTAssertTrue(spin(timeout: 5) { (recorder.reports.last?.height ?? 0) > before }, "\(recorder.reports)")
+        XCTAssertTrue(spin { (recorder.reports.last?.height ?? 0) > before }, "\(recorder.reports)")
     }
 
     // MARK: - Swift side
