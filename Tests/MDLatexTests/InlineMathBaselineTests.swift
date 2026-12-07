@@ -37,7 +37,7 @@ final class InlineMathBaselineTests: XCTestCase {
         let finished = expectation(description: "skeleton didFinish")
         spy.onFinish = { finished.fulfill() }
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
-        wait(for: [finished], timeout: 30)
+        wait(for: [finished], timeout: webKitTimeout)
         objc_setAssociatedObject(webView, "spy", spy, .OBJC_ASSOCIATION_RETAIN)
         return webView
     }
@@ -51,7 +51,7 @@ final class InlineMathBaselineTests: XCTestCase {
             if case .failure(let error) = outcome { XCTFail("JS failed: \(error)") }
             done.fulfill()
         }
-        wait(for: [done], timeout: 15)
+        wait(for: [done], timeout: webKitTimeout)
         return result
     }
 

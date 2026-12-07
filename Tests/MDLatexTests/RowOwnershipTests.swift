@@ -65,7 +65,7 @@ final class RowOwnershipTests: XCTestCase {
     /// holds or `timeout` passes.
     @MainActor
     @discardableResult
-    private func spin(_ window: UIWindow, timeout: TimeInterval = 30, until condition: () -> Bool) -> Bool {
+    private func spin(_ window: UIWindow, timeout: TimeInterval = webKitTimeout, until condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             window.layoutIfNeeded()
@@ -90,7 +90,7 @@ final class RowOwnershipTests: XCTestCase {
             text = value as? String
             done.fulfill()
         }
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: webKitTimeout)
         return text
     }
 

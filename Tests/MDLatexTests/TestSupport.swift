@@ -3,8 +3,12 @@ import XCTest
 import WebKit
 @testable import MDLatex
 
-/// Whether a page has loaded in this test process yet (see `load(_:into:)`).
-@MainActor private var webKitIsWarm = false
+/// How long a test waits for WebKit to answer. On a hosted CI simulator,
+/// launching a WebContent process sometimes takes 20 to 90 s, at any point in
+/// a run, not only for the first page. A wait that succeeds returns as soon as
+/// its condition holds, so this costs nothing in a passing run. Checks that
+/// something does *not* happen keep their own short windows.
+let webKitTimeout: TimeInterval = 120
 
 extension WKWebView {
     /// `callAsyncJavaScript` through its Objective-C entry point. The Swift
@@ -64,7 +68,7 @@ extension XCTestCase {
     /// Spins the main run loop until `condition` holds or `timeout` passes.
     @MainActor
     @discardableResult
-    func spin(timeout: TimeInterval = 30, until condition: () -> Bool) -> Bool {
+    func spin(timeout: TimeInterval = webKitTimeout, until condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
             if Date() > deadline { return false }
@@ -88,10 +92,7 @@ extension XCTestCase {
         let finished = expectation(description: "didFinish")
         spy.onFinish = { finished.fulfill() }
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
-        // The first page in a test run also starts WebKit's processes, which
-        // can take over 30 s on a cold CI simulator.
-        wait(for: [finished], timeout: webKitIsWarm ? 30 : 120)
-        webKitIsWarm = true
+        wait(for: [finished], timeout: webKitTimeout)
         webView.navigationDelegate = nil
     }
 
@@ -108,7 +109,7 @@ extension XCTestCase {
             }
             done.fulfill()
         }
-        wait(for: [done], timeout: 20)
+        wait(for: [done], timeout: webKitTimeout)
         return result
     }
 

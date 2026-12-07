@@ -46,7 +46,7 @@ final class RenderStyleRuntimeTests: XCTestCase {
         let finished = expectation(description: "skeleton didFinish")
         delegate.onFinish = { finished.fulfill() }
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
-        wait(for: [finished], timeout: 30)
+        wait(for: [finished], timeout: webKitTimeout)
         objc_setAssociatedObject(webView, "spy", delegate, .OBJC_ASSOCIATION_RETAIN)
         return webView
     }
@@ -63,7 +63,7 @@ final class RenderStyleRuntimeTests: XCTestCase {
             }
             done.fulfill()
         }
-        wait(for: [done], timeout: 15)
+        wait(for: [done], timeout: webKitTimeout)
         XCTAssertNil(failure, "JS failed: \(String(describing: failure))")
         return result
     }
