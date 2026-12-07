@@ -56,7 +56,7 @@ final class RenderStyleRuntimeTests: XCTestCase {
         let done = expectation(description: "js")
         var result: Any?
         var failure: Error?
-        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { outcome in
+        webView.callAsyncJS(js, arguments: [:]) { outcome in
             switch outcome {
             case .success(let value): result = value
             case .failure(let error): failure = error

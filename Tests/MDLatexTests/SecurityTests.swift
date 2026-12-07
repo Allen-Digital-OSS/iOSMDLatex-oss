@@ -18,6 +18,14 @@ final class SecurityTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private var windows: [UIWindow] = []
+
+    override func tearDown() {
+        windows.forEach { $0.isHidden = true }
+        windows.removeAll()
+        super.tearDown()
+    }
+
     private func loadSkeleton(allowsRemoteImages: Bool = true) -> WKWebView {
         let html = MarkdownLatexView.assembleTemplate(
             raw: MarkdownLatexView.rawKatexTemplate,
@@ -27,6 +35,12 @@ final class SecurityTests: XCTestCase {
         )
         let webView = WebViewPool.makeWebView()
         webView.frame = CGRect(x: 0, y: 0, width: 360, height: 640)
+        // On screen, as a rendered reply is. WebKit throttles timers in a
+        // web view outside any window (to about once a second on iOS 26).
+        let window = UIWindow(frame: webView.frame)
+        window.addSubview(webView)
+        window.isHidden = false
+        windows.append(window)
         load(html, into: webView)
         return webView
     }
@@ -36,7 +50,7 @@ final class SecurityTests: XCTestCase {
                      file: StaticString = #filePath, line: UInt = #line) -> Any? {
         let done = expectation(description: "js")
         var result: Any?
-        webView.callAsyncJavaScript(js, arguments: arguments, in: nil, in: .page) { outcome in
+        webView.callAsyncJS(js, arguments: arguments) { outcome in
             switch outcome {
             case .success(let value): result = value
             case .failure(let error): XCTFail("JS failed: \(error)", file: file, line: line)

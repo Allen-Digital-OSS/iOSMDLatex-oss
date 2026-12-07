@@ -39,7 +39,7 @@ final class WideContentTests: XCTestCase {
     private func run(_ js: String, in webView: WKWebView) -> [String: Any] {
         let done = expectation(description: "js")
         var result: [String: Any] = [:]
-        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { outcome in
+        webView.callAsyncJS(js, arguments: [:]) { outcome in
             if case .success(let value) = outcome { result = value as? [String: Any] ?? [:] }
             if case .failure(let error) = outcome { XCTFail("JS failed: \(error)") }
             done.fulfill()

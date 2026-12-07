@@ -203,7 +203,7 @@ final class FontFaceTests: XCTestCase {
                 .filter(face => face.family.replace(/["']/g, '') === 'Theme')
                 .map(face => face.status).join(','))));
         """
-        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { result in
+        webView.callAsyncJS(js, arguments: [:]) { result in
             statuses = try? result.get() as? String
             measured.fulfill()
         }

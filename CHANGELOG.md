@@ -14,7 +14,7 @@ or later.
 
 ## [Unreleased]
 
-## [3.2.0] - Unreleased
+## [3.2.0] - 2026-12-07
 
 Source compatible with 3.1.0. Rendered content is treated as untrusted
 throughout; see SECURITY.md.

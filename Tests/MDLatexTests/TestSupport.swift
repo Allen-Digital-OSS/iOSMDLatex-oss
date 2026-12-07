@@ -3,6 +3,22 @@ import XCTest
 import WebKit
 @testable import MDLatex
 
+/// Whether a page has loaded in this test process yet (see `load(_:into:)`).
+@MainActor private var webKitIsWarm = false
+
+extension WKWebView {
+    /// `callAsyncJavaScript` through its Objective-C entry point. The Swift
+    /// `Result` form lives in the WebKit Swift overlay (`libswiftWebKit`),
+    /// which iOS 17 and 18 simulator runtimes don't ship: a test bundle that
+    /// uses it doesn't even load there.
+    func callAsyncJS(_ body: String, arguments: [String: Any] = [:],
+                     completion: @escaping (Result<Any?, Error>) -> Void) {
+        __callAsyncJavaScript(body, arguments: arguments, inFrame: nil, in: .page) { value, error in
+            if let error { completion(.failure(error)) } else { completion(.success(value)) }
+        }
+    }
+}
+
 extension RenderStyle {
     /// A skin built in code for a test; a throw fails the test.
     static func make(_ name: String, css: String, script: String? = nil, resourceBundle: Bundle? = nil,
@@ -72,7 +88,10 @@ extension XCTestCase {
         let finished = expectation(description: "didFinish")
         spy.onFinish = { finished.fulfill() }
         webView.loadHTMLString(html, baseURL: MarkdownLatexView.resourceBaseURL)
-        wait(for: [finished], timeout: 30)
+        // The first page in a test run also starts WebKit's processes, which
+        // can take over 30 s on a cold CI simulator.
+        wait(for: [finished], timeout: webKitIsWarm ? 30 : 120)
+        webKitIsWarm = true
         webView.navigationDelegate = nil
     }
 
@@ -82,7 +101,7 @@ extension XCTestCase {
                    file: StaticString = #filePath, line: UInt = #line) -> Any? {
         let done = expectation(description: "js")
         var result: Any?
-        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { outcome in
+        webView.callAsyncJS(js, arguments: [:]) { outcome in
             switch outcome {
             case .success(let value): result = value
             case .failure(let error): XCTFail("JS failed: \(error)", file: file, line: line)
