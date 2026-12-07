@@ -2,6 +2,38 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+        <!--
+          Content-Security-Policy (defense-in-depth XSS guard). Chat/LLM
+          content is rendered through Down with raw-HTML passthrough
+          (`.unsafe`) and injected into `innerHTML`, so an inline event
+          handler or `javascript:` URL in a reply could otherwise run
+          script. Notes:
+            • script-src uses a per-load NONCE (substituted by Swift in
+              `assembleTemplate`). There is no `'unsafe-inline'`, so the
+              only scripts that run are the nonce-carrying tags below (the
+              bundled KaTeX files + the renderer block); injected `on*`
+              handlers and `javascript:`/`vbscript:` URLs are refused by the
+              engine — they cannot carry the nonce. Script injected by the
+              host via WKWebView `evaluateJavaScript` is NOT subject to CSP,
+              so the Swift render calls keep working.
+            • style-src allows 'unsafe-inline' because KaTeX and the Swift
+              `<style>` block rely on inline styles (CSS injection is not a
+              script-execution vector). NO nonce here — a nonce in style-src
+              would make the engine ignore 'unsafe-inline'. `file:` admits
+              the bundled katex.min.css.
+            • KaTeX 0.16.22 is BUNDLED (KatexAssets/, resolved against the
+              file base URL Swift passes to `loadHTMLString`) — rendering
+              never touches the network. The vendored files were verified
+              against the same sha384 SRI hashes the CDN pinning used.
+            • font-src file: admits KaTeX's woff2 fonts; mdl-resource: is
+              MDLatex's own scheme serving the theme face and the fonts a
+              skin references (an allowlist of registered bundle files);
+              data: keeps hand-written data: faces working, and is the
+              base64 fallback for a theme face that can't be served.
+              Remote fonts are refused.
+            • img-src adds mdl-resource: for skin images.
+        -->
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__CSP_NONCE__'; style-src 'unsafe-inline' file:; font-src file: data: mdl-resource:; img-src __IMG_SRC_REMOTE__data: blob: mdl-resource:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
         <meta
         name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
@@ -9,71 +41,976 @@
         <title>KaTeX Renderer</title>
         <link
         rel="stylesheet"
-        href="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css"
+        href="KatexAssets/katex.min.css"
         />
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/contrib/auto-render.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/katex/dist/contrib/mhchem.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/katex.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/contrib/auto-render.min.js"></script>
+        <script nonce="__CSP_NONCE__" src="KatexAssets/contrib/mhchem.min.js"></script>
+        <!-- Base renderer styles. Kept in <head> ABOVE the skin assets and
+             the theme style Swift injects at the end of the head, so
+             cascade order is base → skin → theme: a theme's
+             `body { font-family }` wins over the base rule below (equal
+             specificity, later wins), and a skin's `body.<class>` rules
+             outrank both. -->
+        <style>
+            body {
+                margin: 0;
+                padding: 0;
+                overflow-x: hidden;
+                overflow-y: hidden;
+                font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+            }
+
+            /* The content div */
+            /* Base rules for the template's own zones are wrapped in :where()
+               (zero specificity) so a skin's `.mdl-*` class rules always win. */
+            :where(#content) {
+                contain: layout style;
+                will-change: transform;
+                margin: 0;
+                padding: 0;
+                line-height: 1.5;
+                box-sizing: border-box;
+                word-wrap: break-word;
+                overflow-wrap: break-word;
+                -webkit-text-size-adjust: none;
+            }
+
+            :where(#content) > *:first-child { margin-top: 0 !important; }
+            :where(#content) > *:last-child { margin-bottom: 0 !important; }
+
+            /* Streaming tail. Plain text appended per-token sits
+               here until a syntactic boundary fires and Swift calls
+               `promoteStreamTail` to move it into #content as parsed
+               markdown. Inherits typography so the visual transition from
+               "typing tail" → "committed block" is invisible. */
+            :where(#stream-tail) {
+                margin: 0;
+                padding: 0;
+                line-height: 1.5;
+                box-sizing: border-box;
+                white-space: pre-wrap;
+                word-wrap: break-word;
+                overflow-wrap: break-word;
+                -webkit-text-size-adjust: none;
+            }
+
+            /* Pending-fence visualization. While an unclosed code-fence or
+               LaTeX block is buffered, the tail is replaced with a single
+               <pre class="md-pending"> showing the raw buffer in monospace.
+               Once the closer arrives, Swift swaps to either real
+               syntax-highlighted code or KaTeX-rendered math. */
+            .md-pending {
+                font-family: ui-monospace, SFMono-Regular, Menlo, "Roboto Mono", monospace;
+                background: rgba(128, 128, 128, 0.08);
+                padding: 8px 10px;
+                border-radius: 4px;
+                margin: 4px 0;
+                white-space: pre-wrap;
+                word-wrap: break-word;
+                overflow-wrap: break-word;
+                font-size: 0.95em;
+            }
+
+            /* Word-by-word reveal (`.words` animation mode).
+               Each word starts invisible and fades in on the per-word
+               animation-delay ladder set in wrapAndRevealWords(). opacity-only
+               so layout never shifts and math/code/tables stay intact. */
+            @keyframes wordFadeIn {
+                from { opacity: 0; }
+                to   { opacity: 1; }
+            }
+            .word-reveal {
+                opacity: 0;
+                animation: wordFadeIn 0.06s ease-out forwards;
+            }
+
+            .katex {
+                font-size: 1.1em;
+                line-height: 1.2;
+            }
+
+            /* Make block equations horizontally scrollable when they overflow */
+            .katex-display {
+                overflow-x: auto;
+                overflow-y: hidden;
+                white-space: nowrap;
+                padding: 8px 0;
+                margin: 12px 0;
+                -webkit-overflow-scrolling: touch;
+                scrollbar-width: thin;
+            }
+
+            /* Style the scrollbar for better UX */
+            .katex-display::-webkit-scrollbar {
+                height: 6px;
+            }
+
+            .katex-display::-webkit-scrollbar-track {
+                background: rgba(0, 0, 0, 0.1);
+                border-radius: 3px;
+            }
+
+            .katex-display::-webkit-scrollbar-thumb {
+                background: rgba(0, 0, 0, 0.3);
+                border-radius: 3px;
+            }
+
+            .katex-display::-webkit-scrollbar-thumb:hover {
+                background: rgba(0, 0, 0, 0.5);
+            }
+
+            /* Inline math is plain inline content so it sits on the text's
+               baseline. An `inline-block` with `overflow-x: auto` takes its
+               bottom edge as its baseline (CSS 2.1 §10.8.1), which lifted
+               every inline formula above the line, more so the taller it
+               was (fractions, subscripts). */
+            .katex {
+                display: inline;
+            }
+
+            /* Display math: the inner .katex stays the horizontal scroller,
+               capped at the content width (KaTeX makes it a block).
+               .katex-display alone does not scroll by touch in the web view. */
+            .katex-display > .katex {
+                max-width: 100%;
+                overflow-x: auto;
+            }
+
+            /* Inline math in a table cell stays on one line, as it did when
+               it was an inline-block; a narrow cell would otherwise break it
+               at KaTeX's break points (`D >` | `0`). */
+            table .katex {
+                white-space: nowrap;
+            }
+
+            /* Table styles for GitHub Flavored Markdown tables */
+            table {
+                border-collapse: collapse;
+                margin: 16px 0;
+                width: 100%;
+                overflow-x: auto;
+                display: block;
+                white-space: nowrap;
+            }
+
+            table thead,
+            table tbody {
+                display: table;
+                width: 100%;
+                table-layout: fixed;
+            }
+
+            table th,
+            table td {
+                border: 1px solid rgba(128, 128, 128, 0.3);
+                padding: 8px 12px;
+                text-align: left;
+                vertical-align: top;
+                word-wrap: break-word;
+                white-space: normal;
+            }
+
+            table th {
+                background-color: rgba(128, 128, 128, 0.1);
+                font-weight: 600;
+            }
+
+            table tr:nth-child(even) {
+                background-color: rgba(128, 128, 128, 0.05);
+            }
+
+            /* Blockquote + code — tinted boxes. Without
+               these WebKit's UA default is a bare 40px indent, so quoted
+               cards (e.g. a multiple-choice prompt) lose their tinted box.
+               Skins override these from their own stylesheet. */
+            blockquote {
+                margin: 1em 0;
+                padding: 0.5em 1em;
+                border-left: 4px solid rgba(128, 128, 128, 0.3);
+                background-color: rgba(128, 128, 128, 0.05);
+            }
+            code {
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 0.9em;
+                background-color: rgba(128, 128, 128, 0.1);
+                padding: 0.2em 0.4em;
+                border-radius: 3px;
+            }
+            pre {
+                background-color: rgba(128, 128, 128, 0.1);
+                padding: 1em;
+                border-radius: 6px;
+                overflow-x: auto;
+                margin: 1em 0;
+            }
+            pre code {
+                background: none;
+                padding: 0;
+            }
+
+            /* Responsive table wrapper */
+            @media (max-width: 768px) {
+                table {
+                    font-size: 14px;
+                }
+            
+                table th,
+                table td {
+                    padding: 6px 8px;
+                }
+            }
+
+            /* Image styles for responsive images */
+            img {
+                max-width: 100%;
+                height: auto;
+                display: block;
+                margin: 12px auto;
+                /* 1px grey outline, same tone as table borders. border-box so
+                   the border fits inside max-width: 100% instead of pushing
+                   the right edge past the clipped (overflow-x: hidden) body. */
+                border: 1px solid rgba(128, 128, 128, 0.3);
+                box-sizing: border-box;
+                border-radius: 4px;
+                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+                cursor: pointer;
+                transition: transform 0.2s ease, box-shadow 0.2s ease;
+            }
+
+            /* Hover effect for images to indicate they're clickable. Pointer
+               devices only: on touch, WebKit leaves :hover stuck on the tapped
+               image, and the 1.02 scale pushes its side borders past the
+               clipped edges until the next tap elsewhere. */
+            @media (hover: hover) {
+                img:hover {
+                    transform: scale(1.02);
+                    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+                }
+            }
+
+            /* Ensure images don't overflow the container */
+            :where(#content) img {
+                max-width: 100% !important;
+                width: auto !important;
+                height: auto !important;
+                object-fit: contain;
+            }
+
+            /* Handle images within paragraphs */
+            p img {
+                margin: 8px auto;
+            }
+
+            /* For very large images, add some breathing room */
+            @media (max-width: 480px) {
+                img {
+                    margin: 8px auto;
+                    max-width: calc(100% - 16px);
+                }
+            }
+
+        </style>
+        <!-- The two markers below are replaced once each by Swift in
+             `assembleTemplate`: the first with the skin's inline style and
+             nonce'd script (nothing for standard), the second with the
+             theme style. Their text must not appear anywhere else. -->
+        <!--MDL:SKIN-->
+        <!--MDL:THEME-->
 </head>
-<body>
-    <div id="content"></div>
-    <script>
+<!-- The body class is the skin's name (empty for standard), substituted by
+     Swift in `assembleTemplate`, so the skeleton is self-describing on a
+     fresh load and on WebKit's post-termination reload. A style change
+     reloads the skeleton. -->
+<body class="__BODY_CLASS__">
+    <!-- The "page" card. Unstyled in standard style; a skin (e.g.
+         a ruled-paper skin) paints its background and chrome on it. Both
+         content zones live inside it so the card grows with them. -->
+    <div id="page" class="mdl-page">
+    <!-- Stable region: fully-parsed markdown blocks. Append-only during
+         streaming; treated as frozen by the renderer. -->
+    <div id="content" class="mdl-content"></div>
+    <!-- Streaming region: mutating tail. Plain text appended
+         per-token via `appendStreamToken`; promoted into `#content` as
+         a parsed block when a syntactic boundary is hit via
+         `promoteStreamTail`. When a pending unclosed fence (code or
+         LaTeX) is detected, the tail is replaced with a monospace
+         `.md-pending` block until closure. -->
+    <div id="stream-tail" class="mdl-stream-tail md-streaming"></div>
+    </div>
+    <script nonce="__CSP_NONCE__">
+        // ─── HTML sanitizer (defense-in-depth XSS guard) ─────────────
+        //
+        // Every markdown block reaching an `innerHTML` sink below is
+        // built from chat/LLM content via Down with raw-HTML passthrough
+        // (`.unsafe`), so it can carry attacker markup such as
+        // `<img src=x onerror=...>` or `<a href="javascript:...">`.
+        // Route EVERY string through here before assigning it to a live
+        // `innerHTML`:
+        //   1. Parse in an INERT document (`DOMParser`) — detached nodes
+        //      don't fetch resources and `onerror`/`onload` never fire,
+        //      so the markup is scrubbed before it can touch a browsing
+        //      context.
+        //   2. Drop dangerous elements outright (script/iframe/style/…);
+        //      head-hoisted nodes are discarded by serialising body only.
+        //   3. Strip every inline event handler (`on*`) and neutralise
+        //      `javascript:`/`vbscript:`/`data:text/html` URLs on
+        //      URL-bearing attributes.
+        // LaTeX is plain text in the markup (`\(…\)` / `\[…\]`), so it
+        // round-trips untouched and `renderMathInElement` still renders
+        // it afterwards. The CSP `<meta>` is the engine-level backstop;
+        // this keeps the DOM clean regardless of CSP support.
+        // Every KaTeX pass uses these. `trust: false` (KaTeX's default,
+        // spelled out) keeps \href, \url, \includegraphics and \html*
+        // inert; `maxSize` caps user-specified dimensions (\rule, \kern,
+        // \raisebox) at 100em so one formula can't make a reply a million
+        // pixels tall; `maxExpand` bounds macro expansion.
+        var KATEX_OPTIONS = {
+            delimiters: [
+                { left: "\\(", right: "\\)", display: false },
+                { left: "\\[", right: "\\]", display: true }
+            ],
+            throwOnError: false,
+            trust: false,
+            maxSize: 100,
+            maxExpand: 1000
+        };
+
+        // Elements reply HTML never needs: scripting and embedding, document
+        // metadata (<meta http-equiv=refresh>, <base>), form controls that
+        // could fake an input or a button, and SVG animation (<set>/<animate>
+        // can write an href after sanitizing).
+        var SANITIZE_FORBIDDEN_TAGS = {
+            SCRIPT: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, BASE: 1, LINK: 1,
+            META: 1, FORM: 1, FRAME: 1, FRAMESET: 1, APPLET: 1, STYLE: 1,
+            NOSCRIPT: 1, TEMPLATE: 1, TITLE: 1,
+            INPUT: 1, BUTTON: 1, TEXTAREA: 1, SELECT: 1, OPTION: 1, DIALOG: 1,
+            SET: 1, ANIMATE: 1, ANIMATEMOTION: 1, ANIMATETRANSFORM: 1, FOREIGNOBJECT: 1
+        };
+        var SANITIZE_URL_ATTRS = {
+            href: 1, src: 1, 'xlink:href': 1, action: 1, formaction: 1,
+            background: 1, poster: 1, data: 1, srcset: 1, 'xml:base': 1
+        };
+        // The DOMParser document holds the untrusted markup, and named
+        // elements in it shadow that document's own properties
+        // (`<img name="createTreeWalker">`, `<img name="body">`), as do a
+        // form's named controls on the form. So the scrub never reads a
+        // property of a parsed node by name: it calls the prototypes' own
+        // getters and methods, taken here before any content exists.
+        function protoGetter(proto, name) {
+            for (; proto; proto = Object.getPrototypeOf(proto)) {
+                var d = Object.getOwnPropertyDescriptor(proto, name);
+                if (d && d.get) return d.get;
+            }
+            return null;
+        }
+        var SAFE_DOM = {
+            body: protoGetter(Document.prototype, 'body'),
+            createTreeWalker: Document.prototype.createTreeWalker,
+            tagName: protoGetter(Element.prototype, 'tagName'),
+            attributes: protoGetter(Element.prototype, 'attributes'),
+            removeAttribute: Element.prototype.removeAttribute,
+            setAttribute: Element.prototype.setAttribute,
+            innerHTML: protoGetter(HTMLElement.prototype, 'innerHTML'), // body's own chain
+            parentNode: protoGetter(Node.prototype, 'parentNode'),
+            removeChild: Node.prototype.removeChild
+        };
+        function sanitizeHTML(dirty) {
+            if (!dirty) return '';
+            try {
+                return scrubHTML(String(dirty));
+            } catch (e) {
+                // Never feed an unscrubbed string to a live sink.
+                console.error('sanitizeHTML failed:', e);
+                return '';
+            }
+        }
+        function scrubHTML(dirty) {
+            var D = SAFE_DOM;
+            var doc;
+            try {
+                doc = new DOMParser().parseFromString(dirty, 'text/html');
+            } catch (e) {
+                // Parsing failed — never feed the raw string to a live sink.
+                console.error('sanitizeHTML parse failed:', e);
+                return '';
+            }
+            var root = doc && D.body.call(doc);
+            if (!root) return '';
+            var walker = D.createTreeWalker.call(doc, root, NodeFilter.SHOW_ELEMENT, null);
+            var drop = [];
+            var el = walker.nextNode();
+            while (el) {
+                var tag = String(D.tagName.call(el) || '').toUpperCase();
+                var live = D.attributes.call(el);
+                if (SANITIZE_FORBIDDEN_TAGS[tag]) {
+                    drop.push(el);
+                } else if (live && live.length) {
+                    // Snapshot first — removeAttribute mutates the live map.
+                    var attrs = Array.prototype.slice.call(live);
+                    for (var i = 0; i < attrs.length; i++) {
+                        var name = (attrs[i].name || '').toLowerCase();
+                        var val = attrs[i].value || '';
+                        if (name.indexOf('on') === 0) {           // event handlers
+                            D.removeAttribute.call(el, attrs[i].name);
+                            continue;
+                        }
+                        if (name === 'id' || name === 'name' || name === 'form') {
+                            // DOM clobbering: <img name="getElementById"> replaces
+                            // document.getElementById, and an id="stream-tail" in a
+                            // reply would shadow the page's own element.
+                            D.removeAttribute.call(el, attrs[i].name);
+                            continue;
+                        }
+                        if (SANITIZE_URL_ATTRS[name]) {
+                            // Strip control chars/whitespace before scheme test
+                            // (defeats "java\tscript:" / leading-newline tricks).
+                            var probe = val.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+                            if (probe.indexOf('javascript:') === 0 ||
+                                probe.indexOf('vbscript:') === 0 ||
+                                probe.indexOf('data:text/html') === 0) {
+                                D.removeAttribute.call(el, attrs[i].name);
+                                continue;
+                            }
+                        }
+                        if (name === 'style' &&
+                            (/javascript:|vbscript:|expression\s*\(|behavior\s*:/i.test(val) ||
+                             /position\s*:\s*(fixed|sticky)/i.test(val))) {
+                            // `position: fixed` could lay reply HTML over the
+                            // host's own UI in the bubble.
+                            D.removeAttribute.call(el, attrs[i].name);
+                            continue;
+                        }
+                        if (name === 'class') {
+                            // Only the host styles a reply (KaTeX adds its own
+                            // classes after this pass). Keep Down's code-language
+                            // class; drop the rest so reply HTML can't borrow a
+                            // skin's look (e.g. draw a second paper card).
+                            var kept = val.split(/\s+/).filter(function (c) {
+                                return c.indexOf('language-') === 0;
+                            }).join(' ');
+                            if (kept) D.setAttribute.call(el, 'class', kept); else D.removeAttribute.call(el, 'class');
+                        }
+                    }
+                }
+                el = walker.nextNode();
+            }
+            for (var j = 0; j < drop.length; j++) {
+                var parent = D.parentNode.call(drop[j]);
+                if (parent) D.removeChild.call(parent, drop[j]);
+            }
+            return D.innerHTML.call(root);
+        }
+
+        // A render that replaces or extends #content ends any word reveal
+        // still in flight. The reveal's own settle pass and fallback bail
+        // on the new generation, so hand height reporting and visibility
+        // back here; otherwise the page never reports a height again and
+        // a reveal stopped before its words were wrapped stays invisible.
+        function endWordReveal(content) {
+            suppressAutoHeight = false;
+            content.style.transition = 'none';
+            content.style.opacity = '1';
+        }
+
         function renderAllContent(html, completion) {
             const content = document.getElementById('content');
             if (content) {
-                content.innerHTML = html;
+                const gen = beginRender();
+                endWordReveal(content);
+                content.innerHTML = sanitizeHTML(html);
                 renderMathContent();
+                afterRender(content);
                 setupImageLoadHandlers(); // Setup image load handlers after content is added
-                // Waiting 2 animation frames to ensure layout
-                requestAnimationFrame(() => {
-                    requestAnimationFrame(() => {
-                        updateHeight();
-                        if (completion) completion();
-                    });
-                });
-            }
-        }
-        
-        function renderMathContent() {
-            const content = document.getElementById("content");
-            if (content) {
-                renderMathInElement(content, {
-                    delimiters: [
-                        { left: "\\(", right: "\\)", display: false },
-                        { left: "\\[", right: "\\]", display: true }
-                    ],
-                    throwOnError: false
-                });
+                scheduleSettledHeight(gen);
+                if (completion) afterLayout(completion);
             }
         }
 
-        function updateHeight() {
-            const content = document.getElementById('content');
-            if (content) {
-                setTimeout(() => {
-                    const height = content.scrollHeight;
-                    if (window.webkit?.messageHandlers?.contentHeight) {
-                        window.webkit.messageHandlers.contentHeight.postMessage(height);
-                    }
-                }, 100); // Adjust delay as needed
+        // Runs `callback` once the page's own faces (the theme face, its
+        // bold, a skin's face) have loaded or failed: right away when they
+        // have, else when they land, at most 1s later so a stuck load can't
+        // hold a height. They load asynchronously, so a measurement taken
+        // before they land uses the fallback face and the swap moves the
+        // height a moment later. Incremental reports (`updateHeight`) and
+        // the word reveal wait here; the settled report waits on
+        // `document.fonts.ready`, which also covers KaTeX's faces once the
+        // math has laid out. The call on DOMContentLoaded starts the loads
+        // before any content arrives.
+        function whenThemeFontsReady(callback) {
+            if (!document.fonts || !document.fonts.forEach || typeof Promise === 'undefined') {
+                callback();
+                return;
             }
+            var loads = [];
+            document.fonts.forEach(function (face) {
+                if (face.family.replace(/["']/g, '').indexOf('KaTeX') === 0) return;
+                if (face.status === 'loaded' || face.status === 'error') return;
+                loads.push(face.load().catch(function () {}));
+            });
+            if (loads.length === 0) { callback(); return; }
+            var timeout = new Promise(function (resolve) { setTimeout(resolve, 1000); });
+            Promise.race([Promise.all(loads), timeout]).then(callback);
+        }
+
+        function renderMathContent() {
+            const content = document.getElementById("content");
+            if (content) {
+                renderMathInElement(content, KATEX_OPTIONS);
+            }
+        }
+
+        // ─── Token streaming helpers ────────────────────────────────
+        //
+        // The streaming model has three zones:
+        //   • #content       — frozen, parsed-once markdown blocks
+        //   • #stream-tail   — active tail (plain text spans OR
+        //                      a single .md-pending <pre> when an
+        //                      unclosed fence is buffered)
+        //
+        // Token cadence: Swift calls `appendStreamToken(text)` for
+        // every SSE delta. Boundary commits: Swift calls
+        // `promoteStreamTail(parsedHTML)` to move the accumulated
+        // buffer into #content as a parsed block.
+
+        function appendStreamToken(text) {
+            const tail = document.getElementById('stream-tail');
+            if (!tail) return;
+            // Strip any pending-fence styling — once a normal token
+            // arrives, the tail is plain text again.
+            if (tail.firstChild && tail.firstChild.nodeName === 'PRE'
+                && tail.firstChild.classList.contains('md-pending')) {
+                // We're appending into a pending fence — extend its content
+                tail.firstChild.appendChild(document.createTextNode(text));
+            } else {
+                tail.appendChild(document.createTextNode(text));
+            }
+            contentInjected = true;
+            updateHeight();
+        }
+
+        // Replace the tail with a monospace <pre> showing the entire
+        // pending buffer. Used when a syntactic-fence open is detected
+        // (unclosed ``` or \\( / \\[) — render as plain monospace
+        // until the close arrives.
+        function setStreamPending(buffer) {
+            const tail = document.getElementById('stream-tail');
+            if (!tail) return;
+            tail.innerHTML = '';
+            const pre = document.createElement('pre');
+            pre.className = 'md-pending';
+            pre.textContent = buffer;
+            tail.appendChild(pre);
+            contentInjected = true;
+            updateHeight();
+        }
+
+        // Boundary commit: move the tail's buffer into #content as a
+        // properly-parsed markdown block, clear the tail, run KaTeX
+        // on the new block, and re-register image handlers.
+        function promoteStreamTail(parsedHTML, completion) {
+            const tail = document.getElementById('stream-tail');
+            const content = document.getElementById('content');
+            if (!tail || !content) { if (completion) completion(); return; }
+            const gen = beginRender();
+            endWordReveal(content);
+            const div = document.createElement('div');
+            div.innerHTML = sanitizeHTML(parsedHTML);
+            content.appendChild(div);
+            tail.innerHTML = '';
+            renderMathInElement(div, KATEX_OPTIONS);
+            afterRender(div);
+            setupImageLoadHandlers();
+            scheduleSettledHeight(gen);
+            if (completion) afterLayout(completion);
+        }
+
+        // Clear both zones — used on a non-monotonic content reset
+        // (e.g. the message text was edited rather than extended).
+        function resetAllContent() {
+            const content = document.getElementById('content');
+            const tail = document.getElementById('stream-tail');
+            if (content) {
+                content.innerHTML = '';
+                content.style.transition = 'none';
+                content.style.opacity = '1';
+            }
+            if (tail) tail.innerHTML = '';
+            animationCompleteSent = false;
+            // A new generation invalidates any in-flight word-reveal ticker
+            // and settled-height pass. The render that normally follows
+            // bumps it again, so this pass only posts when none does.
+            suppressAutoHeight = false;
+            lastReportedHeight = 0;
+            scheduleSettledHeight(beginRender());
+        }
+
+        // ─── Word-by-word reveal (typewriter) ───────────────────────
+        //
+        // `renderWithWordReveal` / `wrapAndRevealWords`. Unlike the
+        // `.token` streaming path, this takes the COMPLETE markdown HTML
+        // and animates only its *reveal*:
+        //   1. Inject invisibly (opacity:0) so layout + KaTeX resolve
+        //      before the user sees anything.
+        //   2. Run KaTeX over the whole thing FIRST — otherwise the word
+        //      wrapper fragments `\(…\)` / `\[…\]` across <span>s and
+        //      auto-render can no longer match the delimiters.
+        //   3. Wrap each non-math word in a `.word-reveal` span (and each
+        //      KaTeX formula as one unit) with an incrementing
+        //      `animation-delay` so they fade in in sequence.
+        //
+        // Progressive height (the bit that makes it look right): while
+        // revealing we SUPPRESS the normal full-height `updateHeight` and
+        // instead grow the reported height line-by-line as each word's fade
+        // starts. The SwiftUI frame therefore only ever reaches the
+        // last-revealed line, so the WebView clips everything below it —
+        // unrevealed bullets, dividers, tables and blank space stay hidden
+        // until the typewriter reaches them (height auto-reporting
+        // is suppressed and a per-word height ticker runs instead). Without this the
+        // frame is full-height from frame 1 and the whole skeleton shows up
+        // ahead of the text.
+        var animationCompleteSent = false;
+        var lastReportedHeight = 0;       // word-reveal's progressive height
+
+        // A reveal that threw can't finish on its own: show the content,
+        // report its height and complete, so the host isn't left waiting.
+        function failWordReveal(error) {
+            console.error('word reveal failed:', error);
+            const content = document.getElementById('content');
+            if (content) endWordReveal(content);
+            scheduleSettledHeight(renderGeneration);
+            signalAnimationComplete();
+        }
+
+        function renderWithWordReveal(html, msPerWord) {
+            const content = document.getElementById('content');
+            const tail = document.getElementById('stream-tail');
+            animationCompleteSent = false;
+            if (!content) { signalAnimationComplete(); return; }
+            if (tail) tail.innerHTML = '';
+            suppressAutoHeight = true;   // progressive ticker owns height now
+            lastReportedHeight = 0;
+            const myGen = beginRender();
+
+            content.style.transition = 'none';
+            content.style.opacity = '0';
+            content.innerHTML = sanitizeHTML(html);
+            renderMathContent();        // KaTeX over the full content — once.
+            afterRender(content);
+            setupImageLoadHandlers();
+
+            // The ticker measures each line as it reveals, so lay out with
+            // the theme's faces first (`whenThemeFontsReady`). Then let the
+            // browser process the style change and KaTeX's synchronous DOM
+            // insertion before we walk for word wrapping (two frames, or a
+            // timeout when frames are throttled).
+            whenThemeFontsReady(() => {
+                if (myGen !== renderGeneration) return;
+                afterLayout(() => {
+                    if (myGen !== renderGeneration) return;
+                    try {
+                        wrapAndRevealWords(content, msPerWord, myGen);
+                    } catch (e) {
+                        failWordReveal(e);
+                    }
+                });
+            });
+        }
+
+        function wrapAndRevealWords(container, msPerWord, myGen) {
+            let wordIndex = 0;
+            const wordSpans = [];
+
+            function walk(node) {
+                if (node.nodeType === 3 /* TEXT_NODE */) {
+                    // Skip text inside a KaTeX subtree — math reveals as one unit.
+                    let parent = node.parentElement;
+                    while (parent && parent !== container) {
+                        if (parent.classList && parent.classList.contains('katex')) return;
+                        parent = parent.parentElement;
+                    }
+                    if (!/\S/.test(node.textContent)) return;
+                    const parts = node.textContent.split(/(\s+)/);
+                    const frag = document.createDocumentFragment();
+                    parts.forEach(part => {
+                        if (/^\s+$/.test(part)) {
+                            frag.appendChild(document.createTextNode(part));
+                        } else if (part) {
+                            const span = document.createElement('span');
+                            span.className = 'word-reveal';
+                            span.style.animationDelay = (wordIndex * msPerWord) + 'ms';
+                            span.textContent = part;
+                            frag.appendChild(span);
+                            wordSpans.push(span);
+                            wordIndex++;
+                        }
+                    });
+                    node.parentNode.replaceChild(frag, node);
+                } else if (node.nodeType === 1 /* ELEMENT_NODE */) {
+                    // Math reveals as a SINGLE word in sequence — same staggered
+                    // fade as the surrounding text — instead of appearing all at
+                    // once before the typewriter starts. Treat the math root as
+                    // one reveal unit: block math (`.katex-display`) and inline
+                    // math (`.katex`). Apply the reveal to the whole element and
+                    // do NOT descend (its inner text must stay intact for KaTeX).
+                    const isMath = node.classList &&
+                        (node.classList.contains('katex-display') ||
+                         node.classList.contains('katex'));
+                    if (isMath) {
+                        node.classList.add('word-reveal');
+                        node.style.animationDelay = (wordIndex * msPerWord) + 'ms';
+                        wordSpans.push(node);
+                        wordIndex++;
+                        return;
+                    }
+                    Array.from(node.childNodes).forEach(walk);
+                }
+            }
+
+            walk(container);
+
+            // Reveal the container; words/maths inside stay invisible until
+            // their own per-element fade fires. Layout (and thus full DOM
+            // height) is resolved, but we DON'T report it — the ticker below
+            // grows the height line-by-line so the frame clips the tail.
+            container.style.opacity = '1';
+
+            const totalWords = wordSpans.length;
+            // Everything below #content in the document — in standard
+            // style ≈ 0 (keep the historical +8 breathing room); in
+            // a skinned page the card's bottom padding + border + body
+            // padding, so the growing frame never clips the page edge.
+            // Measured from the BODY top (not the container) so the
+            // card's top padding is counted too.
+            const bodyTop = document.body.getBoundingClientRect().top;
+            const cRect = container.getBoundingClientRect();
+            const bottomPadding = Math.max(8,
+                Math.round(document.body.scrollHeight - (cRect.bottom - bodyTop)));
+            let startedCount = 0;
+            let endedCount = 0;
+
+            // Stop suppressing and settle to the true full height. Fires once
+            // the last word's fade has started (and again on completion) so
+            // any trailing block (math/code/table) is fully included.
+            // This is the reveal's one settled report; it is posted at most
+            // once per generation however many paths call it.
+            function settleFullHeight() {
+                if (myGen !== renderGeneration || settledGeneration === myGen) return;
+                suppressAutoHeight = false;
+                afterLayout(() => {
+                    if (myGen !== renderGeneration || settledGeneration === myGen) return;
+                    settledGeneration = myGen;
+                    renderPending = false;
+                    const finalH = Math.max(document.body.scrollHeight, container.scrollHeight);
+                    lastReportedHeight = Math.max(finalH, lastReportedHeight);
+                    postHeightValue(lastReportedHeight, true);
+                });
+            }
+
+            if (totalWords === 0) {
+                settleFullHeight();
+                signalAnimationComplete(myGen);
+                return;
+            }
+
+            // Throttle native height posts to one per interval. Every post
+            // is a full SwiftUI relayout of the host chat (cell resize +
+            // scroll re-anchor); posting per revealed line stacked those
+            // relayouts back-to-back on low-end devices. A trailing flush
+            // posts the last pending bottom so the frame never ends short
+            // of the reveal.
+            const HEIGHT_POST_INTERVAL_MS = 150;
+            let lastPostTime = 0;
+            let pendingBottom = 0;
+            let trailingTimer = null;
+
+            // Progressive posts stop once the reveal has settled.
+            function postBottomThrottled(bottom) {
+                if (settledGeneration === myGen || bottom <= lastReportedHeight) return;
+                const now = Date.now();
+                const elapsed = now - lastPostTime;
+                if (elapsed >= HEIGHT_POST_INTERVAL_MS) {
+                    lastPostTime = now;
+                    lastReportedHeight = bottom;
+                    postHeightValue(bottom, false);
+                    return;
+                }
+                pendingBottom = Math.max(pendingBottom, bottom);
+                if (trailingTimer) return;
+                trailingTimer = setTimeout(() => {
+                    trailingTimer = null;
+                    if (myGen !== renderGeneration || settledGeneration === myGen) return;
+                    if (pendingBottom > lastReportedHeight) {
+                        lastPostTime = Date.now();
+                        lastReportedHeight = pendingBottom;
+                        postHeightValue(pendingBottom, false);
+                    }
+                }, HEIGHT_POST_INTERVAL_MS - elapsed);
+            }
+
+            wordSpans.forEach(span => {
+                // Grow the reported height to this word's line as its fade
+                // STARTS (delay = wordIndex * msPerWord). Throttled — the
+                // frame steps down the page a beat behind the reveal and
+                // clips everything still to come.
+                span.addEventListener('animationstart', () => {
+                    if (myGen !== renderGeneration) return;
+                    const bottom = Math.round(span.getBoundingClientRect().bottom - bodyTop) + bottomPadding;
+                    postBottomThrottled(bottom);
+                    startedCount++;
+                    if (startedCount >= totalWords) settleFullHeight();
+                }, { once: true });
+
+                // Counter-based completion: signal native once EVERY word has
+                // finished its fade (robust to DOM-walk order vs. only
+                // watching the document-last span).
+                span.addEventListener('animationend', () => {
+                    if (myGen !== renderGeneration) return;
+                    endedCount++;
+                    if (endedCount >= totalWords) signalAnimationComplete(myGen);
+                }, { once: true });
+            });
+
+            // Safety net if animationstart/end never fire (browser quirk /
+            // the pooled WebView was recycled mid-reveal): settle height +
+            // complete so the native side isn't left awaiting forever.
+            const fallbackDelay = totalWords * msPerWord + 600;
+            setTimeout(() => {
+                if (myGen !== renderGeneration) return;
+                settleFullHeight();
+                signalAnimationComplete(myGen);
+            }, fallbackDelay);
+        }
+
+        function signalAnimationComplete(myGen) {
+            if (myGen !== undefined && myGen !== renderGeneration) return;
+            if (animationCompleteSent) return;
+            animationCompleteSent = true;
+            if (window.webkit?.messageHandlers?.animationComplete) {
+                window.webkit.messageHandlers.animationComplete.postMessage(1);
+            }
+        }
+
+        // ─── Height reporting ──────────────────────────────────────
+        //
+        // Every height post is a SwiftUI relayout of the host row, so the
+        // page reports sparingly:
+        //   • Nothing before content is injected (the empty skeleton has
+        //     no meaningful height).
+        //   • Each render bumps `renderGeneration` and posts ONE settled
+        //     report once fonts are ready and two frames have laid out.
+        //     Height sources in between (image loads, resizes) are held
+        //     back — the settled report measures after them.
+        //   • After that, real changes (late images, font swaps, streamed
+        //     tokens) are coalesced to at most one post per frame, only
+        //     when the height actually moved.
+        // A post is { height, generation, settled }; Swift drops stale
+        // generations.
+        var renderGeneration = 0;
+        var settledGeneration = 0;
+        var contentInjected = false;
+        var renderPending = false;        // a settled report is on its way
+        var suppressAutoHeight = false;   // word-reveal owns height while true
+        var lastPostedHeight = -1;
+        var heightPostQueued = false;
+
+        // Measure the body so we cover BOTH #content (frozen blocks) and
+        // #stream-tail (mutating tail).
+        function measureHeight() {
+            return document.body.scrollHeight;
+        }
+
+        function postHeightValue(h, settled) {
+            if (!contentInjected) return;
+            lastPostedHeight = h;
+            if (window.webkit?.messageHandlers?.contentHeight) {
+                window.webkit.messageHandlers.contentHeight.postMessage(
+                    { height: h, generation: renderGeneration, settled: settled });
+            }
+        }
+
+        // Two animation frames (layout done), or a timeout when frames are
+        // throttled (a WebView off-screen), whichever comes first.
+        function afterLayout(callback) {
+            var done = false;
+            function run() { if (!done) { done = true; callback(); } }
+            requestAnimationFrame(() => requestAnimationFrame(run));
+            setTimeout(run, 250);
+        }
+
+        function beginRender() {
+            contentInjected = true;
+            renderPending = true;
+            return ++renderGeneration;
+        }
+
+        function scheduleSettledHeight(gen) {
+            // Wait for layout first: it is what starts loading the faces
+            // the new content needs (KaTeX's, a skin's), so `fonts.ready`
+            // read afterwards covers them. A face that never settles must
+            // not hold the report forever.
+            afterLayout(() => {
+                const fontsReady = Promise.race([
+                    (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve(),
+                    new Promise(resolve => setTimeout(resolve, 1500))
+                ]);
+                fontsReady.then(() => afterLayout(() => {
+                    if (gen !== renderGeneration || suppressAutoHeight) return;
+                    renderPending = false;
+                    settledGeneration = gen;
+                    postHeightValue(measureHeight(), true);
+                }));
+            });
+        }
+
+        // Re-confirms the current height (a retained page mounted again).
+        function reportSettledHeight() {
+            if (!contentInjected || renderPending || suppressAutoHeight) return;
+            scheduleSettledHeight(renderGeneration);
+        }
+
+        // A later change: coalesced to one post per frame, skipped while a
+        // settled report is pending (it will measure after this anyway)
+        // and while a word reveal owns the height.
+        function updateHeight() {
+            if (!contentInjected || suppressAutoHeight || renderPending || heightPostQueued) return;
+            heightPostQueued = true;
+            // Measured with the theme's faces (see `whenThemeFontsReady`).
+            whenThemeFontsReady(() => {
+                afterLayout(() => {
+                    heightPostQueued = false;
+                    if (suppressAutoHeight || renderPending) return;
+                    const h = measureHeight();
+                    if (h !== lastPostedHeight) postHeightValue(h, false);
+                });
+            });
         }
 
         // Update height when images load and setup image tap handlers
         function setupImageLoadHandlers() {
             const images = document.querySelectorAll('img');
             images.forEach(img => {
-                if (img.complete) {
-                    updateHeight();
-                } else {
-                    img.addEventListener('load', updateHeight);
+                // Bind once per element: this runs after EVERY committed
+                // block during streaming and re-scans the whole document,
+                // so without the guard a still-loading image would stack a
+                // listener per block.
+                if (img.dataset.mdlBound) return;
+                img.dataset.mdlBound = '1';
+                if (!img.complete) {
+                    img.addEventListener('load', function () {
+                        afterRender(img.parentElement);
+                        updateHeight();
+                    });
                     img.addEventListener('error', updateHeight);
                 }
-                
+
                 // Add click handler for image taps
                 img.addEventListener('click', function(event) {
                     event.preventDefault();
                     const imageUrl = img.src || img.getAttribute('src') || '';
+                    // Swift re-checks the scheme; this just avoids posting
+                    // tel:, file: or app-scheme URLs at all.
+                    if (!/^(https:|data:image\/)/i.test(imageUrl)) return;
                     if (window.webkit?.messageHandlers?.imageTapped) {
                         window.webkit.messageHandlers.imageTapped.postMessage(imageUrl);
                     }
@@ -84,163 +1021,52 @@
             });
         }
 
-        // Called on DOMContentLoaded to do initial setup.
-        // The actual text is injected from Swift code.
+        // ─── Skin hooks ────────────────────────────────────────────────
+        //
+        // The template never branches on a skin. A skin's script (inlined
+        // in <head> with the page nonce) may set `window.MDLatexSkin` to an
+        // object with optional hooks:
+        //   apply(body)            — once the skeleton has loaded
+        //                            (compute metrics, warm fonts, …)
+        //   afterRender(container) — after markdown + math landed in
+        //                            `container` (grid snapping, …)
+        function callSkinHook(hook, arg) {
+            var skin = window.MDLatexSkin;
+            if (skin && typeof skin[hook] === 'function') {
+                try { skin[hook](arg); } catch (e) { console.error('skin.' + hook + ' failed:', e); }
+            }
+        }
+        function afterRender(container) {
+            if (!container) return;
+            callSkinHook('afterRender', container);
+        }
+
+        // A late font swap (KaTeX faces load lazily as math renders; a
+        // skin or host face may land after first paint) changes block
+        // heights → let the skin re-snap, then re-measure. Fires once per
+        // loading batch, bounded by the number of distinct faces.
+        if (document.fonts && document.fonts.addEventListener) {
+            document.fonts.addEventListener('loadingdone', function () {
+                afterRender(document.getElementById('content'));
+                updateHeight();
+            });
+        }
+
+        // Any later size change (an image or font arriving, a skin
+        // re-snapping) — coalesced by `updateHeight`.
+        if (window.ResizeObserver) {
+            new ResizeObserver(function () { updateHeight(); }).observe(document.body);
+        }
+
+        // Called on DOMContentLoaded to do initial setup. The actual text
+        // is injected from Swift code; the empty skeleton reports no height.
         document.addEventListener("DOMContentLoaded", function () {
-            updateHeight();
+            callSkinHook('apply', document.body);
+            // Start loading the theme's faces now, so they have usually
+            // landed by the time the first content is measured.
+            whenThemeFontsReady(function () {});
         });
     </script>
-    <style>
-        body {
-            margin: 0;
-            padding: 0;
-            overflow-x: hidden;
-            overflow-y: hidden;
-            font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif;
-        }
-
-        /* The content div */
-        #content {
-            contain: layout style;
-            will-change: transform;
-            margin: 0;
-            padding: 0;
-            line-height: 1.5;
-            box-sizing: border-box;
-            word-wrap: break-word;
-            overflow-wrap: break-word;
-            -webkit-text-size-adjust: none;
-        }
-
-        .katex {
-            font-size: 1.1em;
-            line-height: 1.2;
-        }
-
-        /* Make block equations horizontally scrollable when they overflow */
-        .katex-display {
-            overflow-x: auto;
-            overflow-y: hidden;
-            white-space: nowrap;
-            padding: 8px 0;
-            margin: 12px 0;
-            -webkit-overflow-scrolling: touch;
-            scrollbar-width: thin;
-        }
-
-        /* Style the scrollbar for better UX */
-        .katex-display::-webkit-scrollbar {
-            height: 6px;
-        }
-
-        .katex-display::-webkit-scrollbar-track {
-            background: rgba(0, 0, 0, 0.1);
-            border-radius: 3px;
-        }
-
-        .katex-display::-webkit-scrollbar-thumb {
-            background: rgba(0, 0, 0, 0.3);
-            border-radius: 3px;
-        }
-
-        .katex-display::-webkit-scrollbar-thumb:hover {
-            background: rgba(0, 0, 0, 0.5);
-        }
-
-        /* Ensure inline math doesn't break and stays readable */
-        .katex {
-            max-width: 100%;
-            overflow-x: auto;
-            display: inline-block;
-        }
-
-        /* Table styles for GitHub Flavored Markdown tables */
-        table {
-            border-collapse: collapse;
-            margin: 16px 0;
-            width: 100%;
-            overflow-x: auto;
-            display: block;
-            white-space: nowrap;
-        }
-
-        table thead,
-        table tbody {
-            display: table;
-            width: 100%;
-            table-layout: fixed;
-        }
-
-        table th,
-        table td {
-            border: 1px solid rgba(128, 128, 128, 0.3);
-            padding: 8px 12px;
-            text-align: left;
-            vertical-align: top;
-            word-wrap: break-word;
-            white-space: normal;
-        }
-
-        table th {
-            background-color: rgba(128, 128, 128, 0.1);
-            font-weight: 600;
-        }
-
-        table tr:nth-child(even) {
-            background-color: rgba(128, 128, 128, 0.05);
-        }
-
-        /* Responsive table wrapper */
-        @media (max-width: 768px) {
-            table {
-                font-size: 14px;
-            }
-            
-            table th,
-            table td {
-                padding: 6px 8px;
-            }
-        }
-
-        /* Image styles for responsive images */
-        img {
-            max-width: 100%;
-            height: auto;
-            display: block;
-            margin: 12px auto;
-            border-radius: 4px;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-            cursor: pointer;
-            transition: transform 0.2s ease, box-shadow 0.2s ease;
-        }
-        
-        /* Hover effect for images to indicate they're clickable */
-        img:hover {
-            transform: scale(1.02);
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-        }
-
-        /* Ensure images don't overflow the container */
-        #content img {
-            max-width: 100% !important;
-            width: auto !important;
-            height: auto !important;
-            object-fit: contain;
-        }
-
-        /* Handle images within paragraphs */
-        p img {
-            margin: 8px auto;
-        }
-
-        /* For very large images, add some breathing room */
-        @media (max-width: 480px) {
-            img {
-                margin: 8px auto;
-                max-width: calc(100% - 16px);
-            }
-        }
-    </style>
 </body>
 </html>
 

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: xcodebuild test (iOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          # The image's default Xcode can be older than its newest simulator
+          # runtime, and a test bundle built with one SDK may not load on
+          # another OS. Use the newest Xcode and a runtime from its SDK.
+          xcode=$(ls -d /Applications/Xcode_[0-9]*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          swift --version
+
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          # The runner image's simulator list changes over time: take an
+          # available iPhone on the runtime that matches the SDK's major
+          # version (else the newest iOS runtime).
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          udid=$(xcrun simctl list devices available -j | SDK="$sdk" python3 -c '
+          import json, os, re, sys
+          major = os.environ["SDK"].split(".")[0]
+          def version(rt):
+              m = re.search(r"iOS-(\d+)-(\d+)", rt)
+              return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+          devices = json.load(sys.stdin)["devices"]
+          runtimes = sorted((rt for rt in devices if "iOS" in rt), key=version, reverse=True)
+          runtimes.sort(key=lambda rt: str(version(rt)[0]) != major)
+          print(next(d["udid"] for rt in runtimes for d in devices[rt] if d["name"].startswith("iPhone")))
+          ')
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+          echo "SDK $sdk"
+          xcrun simctl list devices available | grep "$udid"
+
+      - name: Test
+        run: |
+          xcodebuild \
+            -scheme MDLatex \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -skipPackagePluginValidation \
+            -resultBundlePath TestResults.xcresult \
+            test
+
+      - name: Upload result bundle
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TestResults
+          path: TestResults.xcresult
+          retention-days: 7
+
+  lint:
+    name: SwiftLint
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      SWIFTLINT_VERSION: 0.63.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SwiftLint ${{ env.SWIFTLINT_VERSION }}
+        run: |
+          # Pinned so a new SwiftLint release cannot turn `--strict` red on its own.
+          curl -fsSL -o swiftlint.zip \
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
+          unzip -q swiftlint.zip -d "$RUNNER_TEMP/swiftlint"
+          echo "$RUNNER_TEMP/swiftlint" >> "$GITHUB_PATH"
+
+      - name: Lint
+        run: swiftlint lint --strict

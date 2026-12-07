@@ -1,0 +1,7 @@
+/* Sample skin for the tests: scoped to its name, uses the page structure,
+   and references one font and one image from the bundle (served to the page
+   over mdl-resource:). testskin-face.ttf is a copy of Plus Jakarta Sans
+   Medium (SIL OFL 1.1, see Sources/MDLatex/Fonts/OFL.txt). */
+@font-face { font-family: 'TestSkinFace'; src: url('testskin-face.ttf') format('truetype'); }
+body.testskin .mdl-page { background-color: rgb(1, 2, 3); }
+.testskin .mdl-content { background-image: url('dot.png'); font-family: 'TestSkinFace'; }

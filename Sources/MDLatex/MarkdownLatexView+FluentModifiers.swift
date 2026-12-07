@@ -9,14 +9,35 @@ import SwiftUI
 
 // MARK: - Fluent Modifiers
 extension MarkdownLatexView {
-    /// Toggles animation config for chunk-based rendering
+    /// Toggles animation config for chunk-based rendering.
+    /// Legacy convenience — defaults `mode` to `.chunk`. Prefer
+    /// `animation(_:)` to pass a full config (mode + msPerWord).
     @discardableResult
     func animationEnabled(_ value: Bool, chunkRenderingDuration: TimeInterval = 0.3) -> Self {
-        let view = self
-        view.viewModel.animationConfig = AnimationConfiguration(isEnabled: value, chunkRenderingDuration: chunkRenderingDuration)
+        var view = self
+        view.animationConfig = AnimationConfiguration(isEnabled: value, chunkRenderingDuration: chunkRenderingDuration)
+        return view
+    }
+
+    /// Sets the full animation configuration, preserving `mode` and
+    /// `msPerWord`. `MDLatex.render(animation:)` routes through this so
+    /// callers' `.token` / `.words` selections actually reach the view.
+    @discardableResult
+    func animation(_ config: AnimationConfiguration) -> Self {
+        var view = self
+        view.animationConfig = config
         return view
     }
     
+    /// `.token` mode: marks the stream complete so the residual tail is
+    /// force-committed and `onComplete` fires. No-op otherwise.
+    @discardableResult
+    func streamingComplete(_ value: Bool) -> Self {
+        var view = self
+        view.isStreamingComplete = value
+        return view
+    }
+
     /// Sets the desired content width
     @discardableResult
     func contentWidth(_ value: CGFloat) -> Self {
@@ -49,21 +70,21 @@ extension MarkdownLatexView {
         return view
     }
     
-    /// Customizes the theme configuration
+    /// Called whenever the measured content height changes.
     @discardableResult
-    func themeConfiguration(backgroundColor: Color,
-                            fontColor: Color,
-                            fontSize: CGFloat,
-                            fontFamily: String,
-                            userInteractionEnabled: Bool) -> Self {
-        let view = self
-        view.viewModel.themeConfig = ThemeConfiguration(
-            backgroundColor: backgroundColor,
-            fontColor: fontColor,
-            fontSize: fontSize,
-            fontFamily: fontFamily,
-            userInteractionEnabled: userInteractionEnabled
-        )
+    func onHeightChange(_ handler: ((CGFloat) -> Void)?) -> Self {
+        var view = self
+        view.onHeightChange = handler
+        return view
+    }
+
+    /// Sets the full theme configuration (colours, font, interaction, style).
+    /// `MDLatex.render(theme:)` routes through this so every field —
+    /// including `style` — reaches the view unchanged.
+    @discardableResult
+    func themeConfiguration(_ config: ThemeConfiguration) -> Self {
+        var view = self
+        view.themeConfig = config
         return view
     }
 }
